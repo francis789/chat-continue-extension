@@ -30,6 +30,22 @@
   let _rev = 0;
   let _failCount = 0;
   let _running = false;
+  let _keepAliveTimer = null;
+
+  function _startKeepAlive() {
+    if (_keepAliveTimer) return;
+    _keepAliveTimer = setInterval(() => {
+      try {
+        chrome.runtime.getPlatformInfo?.(() => {});
+      } catch (_) {}
+    }, 20000);
+  }
+
+  function _stopKeepAlive() {
+    if (!_keepAliveTimer) return;
+    clearInterval(_keepAliveTimer);
+    _keepAliveTimer = null;
+  }
 
   async function _getTargetTabs(includeExternal) {
     const ids = new Set();
@@ -55,14 +71,14 @@
   }
 
   async function _processPendingTabReload() {
-    if (!chrome.storage?.session) return;
+    if (!chrome.storage?.local) return;
     try {
-      const { __devPendingTabReload, __devReloadTs } = await chrome.storage.session.get([
+      const { __devPendingTabReload, __devReloadTs } = await chrome.storage.local.get([
         '__devPendingTabReload',
         '__devReloadTs',
       ]);
       if (!Array.isArray(__devPendingTabReload) || __devPendingTabReload.length === 0) return;
-      await chrome.storage.session.remove(['__devPendingTabReload', '__devReloadTs']);
+      await chrome.storage.local.remove(['__devPendingTabReload', '__devReloadTs']);
       if (__devReloadTs && Date.now() - __devReloadTs > 30000) return;
       for (const tabId of __devPendingTabReload) {
         try {
@@ -97,11 +113,11 @@
     }
 
     const includeExternal = scope !== 'extension-ui' && CONFIG.autoReloadTab;
-    if (chrome.storage?.session && (includeExternal || (CONFIG.internalPages || []).length > 0)) {
+    if (chrome.storage?.local && (includeExternal || (CONFIG.internalPages || []).length > 0)) {
       const tabIds = await _getTargetTabs(includeExternal);
       if (tabIds.length > 0) {
         try {
-          await chrome.storage.session.set({
+          await chrome.storage.local.set({
             __devPendingTabReload: tabIds,
             __devReloadTs: Date.now(),
           });
@@ -127,6 +143,7 @@
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
           _failCount = 0;
+          _startKeepAlive();
 
           if (data.initial) {
             _rev = data.rev || 1;
@@ -138,16 +155,30 @@
             if (data.reloadScope !== 'css') break;
           }
         } catch (_) {
+          _stopKeepAlive();
           const delay = BACKOFF_MS[Math.min(_failCount, BACKOFF_MS.length - 1)];
           _failCount += 1;
           await new Promise((r) => setTimeout(r, delay));
         }
       }
     } finally {
+      _stopKeepAlive();
       _running = false;
     }
   }
 
+  if (chrome.alarms) {
+    try {
+      chrome.alarms.create('__devWatcherTick', { periodInMinutes: 0.5 });
+      chrome.alarms.onAlarm.addListener((alarm) => {
+        if (alarm?.name === '__devWatcherTick') {
+          _pollLoop();
+        }
+      });
+    } catch (_) {}
+  }
+
+  chrome.runtime.onInstalled?.addListener(_processPendingTabReload);
   chrome.runtime.onStartup?.addListener(_processPendingTabReload);
   _processPendingTabReload();
   _pollLoop();
