@@ -1,3 +1,5 @@
+importScripts('dev-reload-sw.js');
+
 /**
  * Mantém o poller ativo enquanto houver abas "armadas".
  * Timers do content script são fortemente throttled com a aba/minimizado
