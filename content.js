@@ -1424,6 +1424,10 @@
     return /gemini\.google\.com$/.test(host());
   }
 
+  function isAIStudio() {
+    return /aistudio\.google\.com$/.test(host());
+  }
+
   function isDeepSeek() {
     return /chat\.deepseek\.com$/.test(host());
   }
@@ -1434,6 +1438,536 @@
 
   function isNotebookLM() {
     return /notebooklm\.google\.com$|notebook\.google\.com$|notebooklm\.google$/.test(host());
+  }
+
+  // ─── Sincronização de modelo e nível de raciocínio entre abas ────
+
+  const MODEL_PREFS_KEY = 'cca_model_prefs';
+  let isAutoSelectingModel = false;
+  let modelCaptureTimer = null;
+  let modelSyncInFlight = false;
+  let lastModelAlertInfo = null; // { message, prefs }
+
+  function getModelPlatformKey() {
+    if (isChatGPT()) return 'chatgpt';
+    if (isGeminiApp()) return 'gemini';
+    if (isClaude()) return 'claude';
+    if (isDeepSeek()) return 'deepseek';
+    if (isAIStudio()) return 'aistudio';
+    if (isPerplexity()) return 'perplexity';
+    return null;
+  }
+
+  function cleanElementLabel(el) {
+    if (!el) return '';
+    try {
+      const clone = el.cloneNode(true);
+      const noise = clone.querySelectorAll(
+        'svg, mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, [aria-hidden="true"]'
+      );
+      for (const n of noise) n.remove();
+      const raw = (clone.innerText || clone.textContent || '').replace(/\s+/g, ' ').trim();
+      if (raw) {
+        return raw
+          .replace(/\b(keyboard_arrow_down|arrow_drop_down|expand_more|chevron_down|unfold_more)\b/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+      }
+    } catch {
+      // ignore
+    }
+    return (el.getAttribute('aria-label') || el.textContent || '')
+      .replace(/\b(keyboard_arrow_down|arrow_drop_down|expand_more|chevron_down|unfold_more)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function normalizeModelKey(str) {
+    return String(str || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9.+]+/g, ' ')
+      .trim();
+  }
+
+  function modelLabelsMatch(current, target) {
+    const a = normalizeModelKey(current);
+    const b = normalizeModelKey(target);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    // Aceita match se um contém o outro de forma significativa (ex.: "2.5 Pro" vs "Gemini 2.5 Pro")
+    if (b.length >= 2 && a.includes(b)) return true;
+    if (a.length >= 2 && b.includes(a)) return true;
+    return false;
+  }
+
+  function findModelSelectorButton() {
+    const platform = getModelPlatformKey();
+    if (!platform) return null;
+
+    if (platform === 'chatgpt') {
+      const direct = queryAll(
+        'button[data-testid="model-switcher-dropdown-button"], [data-testid*="model-switcher"] button'
+      ).find((b) => !b.closest('#cca-root'));
+      if (direct) return direct;
+      return (
+        queryAll('header button[aria-haspopup="menu"], main button[aria-haspopup="menu"]').find((b) => {
+          if (b.closest('#cca-root')) return false;
+          const t = cleanElementLabel(b);
+          return /\b(chatgpt|gpt|o1|o3|o4|auto|instant|thinking|pro)\b/i.test(t);
+        }) || null
+      );
+    }
+
+    if (platform === 'gemini') {
+      const direct = queryAll(
+        'bard-mode-switcher button, button[data-test-id="bard-mode-menu-button"], [data-test-id="model-selector"] button, .gds-mode-switch-button'
+      ).find((b) => !b.closest('#cca-root'));
+      if (direct) return direct;
+      return (
+        queryAll('button[aria-haspopup="menu"], button[aria-haspopup="listbox"]').find((b) => {
+          if (b.closest('#cca-root')) return false;
+          const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+          const t = cleanElementLabel(b).toLowerCase();
+          return (
+            /model|modelo|mode|modo|alternar/.test(aria) ||
+            /\b(flash|pro|thinking|raciocinio|rápido|rapido|2\.5|2\.0|3\.0)\b/i.test(t)
+          );
+        }) || null
+      );
+    }
+
+    if (platform === 'claude') {
+      const direct = queryAll('button[data-testid="model-selector-dropdown"]').find(
+        (b) => !b.closest('#cca-root')
+      );
+      if (direct) return direct;
+      return (
+        queryAll('button[aria-haspopup="menu"], button[aria-haspopup="listbox"]').find((b) => {
+          if (b.closest('#cca-root')) return false;
+          const t = cleanElementLabel(b);
+          return /\b(claude|sonnet|opus|haiku)\b/i.test(t);
+        }) || null
+      );
+    }
+
+    if (platform === 'aistudio') {
+      return (
+        queryAll(
+          'ms-model-selector button, ms-model-selector [role="combobox"], mat-select[aria-label*="model" i]'
+        ).find((b) => !b.closest('#cca-root')) || null
+      );
+    }
+
+    if (platform === 'perplexity') {
+      return (
+        queryAll(
+          'button[data-testid*="model" i], button[aria-label*="Model" i], button[aria-label*="Modelo" i]'
+        ).find((b) => !b.closest('#cca-root')) || null
+      );
+    }
+
+    return null;
+  }
+
+  function findModelMenuOptions() {
+    const platform = getModelPlatformKey();
+    let selectors = [
+      '[role="menu"] [role="menuitem"]',
+      '[role="menu"] [role="menuitemradio"]',
+      '[role="listbox"] [role="option"]',
+      '[data-radix-popper-content-wrapper] [role="menuitem"]',
+      '[data-radix-popper-content-wrapper] [role="menuitemradio"]',
+      '[data-radix-popper-content-wrapper] [role="option"]',
+    ];
+    if (platform === 'gemini' || platform === 'aistudio') {
+      selectors = [
+        '.cdk-overlay-pane [role="menuitem"]',
+        '.cdk-overlay-pane [role="menuitemradio"]',
+        '.cdk-overlay-pane [role="option"]',
+        '.cdk-overlay-pane button.mat-mdc-menu-item',
+        '.cdk-overlay-pane mat-option',
+        'mat-menu-panel button',
+        ...selectors,
+      ];
+    } else if (platform === 'chatgpt') {
+      selectors = ['[data-testid^="model-switcher-"]', ...selectors];
+    }
+
+    const seen = new Set();
+    const out = [];
+    for (const sel of selectors) {
+      for (const el of queryAll(sel)) {
+        if (el.closest('#cca-root') || seen.has(el)) continue;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+        const label = cleanElementLabel(el);
+        if (!label) continue;
+        seen.add(el);
+        out.push({ el, label });
+      }
+    }
+    return out;
+  }
+
+  function findReasoningControls() {
+    const platform = getModelPlatformKey();
+    if (!platform) return [];
+
+    if (platform === 'deepseek') {
+      return queryAll('button, [role="button"]').filter((b) => {
+        if (b.closest('#cca-root')) return false;
+        const t = cleanElementLabel(b);
+        return /deepthink|\br1\b/i.test(t);
+      });
+    }
+
+    const selectors = [
+      'button[data-testid*="thinking" i]',
+      'button[data-testid*="reason" i]',
+      'button[aria-label*="thinking" i]',
+      'button[aria-label*="reason" i]',
+      'button[aria-label*="racioc" i]',
+      '[role="switch"][aria-label*="thinking" i]',
+      '[role="switch"][aria-label*="racioc" i]',
+      'mat-select[aria-label*="thinking" i]',
+    ];
+    const seen = new Set();
+    const list = [];
+    for (const sel of selectors) {
+      for (const el of queryAll(sel)) {
+        if (el.closest('#cca-root') || seen.has(el)) continue;
+        seen.add(el);
+        list.push(el);
+      }
+    }
+
+    if (list.length === 0 && (platform === 'chatgpt' || platform === 'claude' || platform === 'aistudio')) {
+      for (const el of queryAll('button, [role="button"], [role="switch"]')) {
+        if (el.closest('#cca-root') || seen.has(el)) continue;
+        const t = cleanElementLabel(el);
+        if (/^(thinking|extended thinking|raciocínio|standard|extended|light|heavy|low|medium|high|max)$/i.test(t)) {
+          seen.add(el);
+          list.push(el);
+        }
+      }
+    }
+    return list;
+  }
+
+  function readReasoningState(controls) {
+    if (!controls || controls.length === 0) return '';
+    const el = controls[0];
+    const role = el.getAttribute('role') || '';
+    const ariaPressed = el.getAttribute('aria-pressed');
+    const ariaChecked = el.getAttribute('aria-checked');
+    const dataState = el.getAttribute('data-state');
+    const label = cleanElementLabel(el);
+
+    if (role === 'switch' || ariaPressed !== null || ariaChecked !== null || dataState === 'checked' || dataState === 'unchecked') {
+      const active =
+        ariaPressed === 'true' ||
+        ariaChecked === 'true' ||
+        dataState === 'checked' ||
+        el.classList.contains('ds-toggle-button--selected');
+      return `${label || 'Thinking'}:${active ? 'ON' : 'OFF'}`;
+    }
+
+    // Controle tipo dropdown/pill cujo próprio texto indica o nível (ex: "Extended", "High", "Thinking")
+    return label;
+  }
+
+  function readCurrentModelAndReasoning() {
+    const modelBtn = findModelSelectorButton();
+    const modelLabel = modelBtn ? cleanElementLabel(modelBtn) : '';
+    const reasoningControls = findReasoningControls();
+    const reasoningLabel = readReasoningState(reasoningControls);
+    return { modelLabel, reasoningLabel, hasAnyControl: !!(modelBtn || reasoningControls.length) };
+  }
+
+  function getSavedModelPrefs() {
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.get([MODEL_PREFS_KEY], (res) => {
+          resolve(res && typeof res[MODEL_PREFS_KEY] === 'object' ? res[MODEL_PREFS_KEY] : {});
+        });
+      } catch {
+        resolve({});
+      }
+    });
+  }
+
+  function saveModelPrefForPlatform(platform, pref) {
+    if (!platform) return;
+    getSavedModelPrefs().then((all) => {
+      const next = {
+        ...all,
+        [platform]: {
+          modelLabel: pref.modelLabel || '',
+          reasoningLabel: pref.reasoningLabel || '',
+          updatedAt: Date.now(),
+        },
+      };
+      chrome.storage.local.set({ [MODEL_PREFS_KEY]: next });
+      dlog('modelo salvo para', platform, next[platform]);
+    });
+  }
+
+  function showModelSelectionAlert(message, prefs = null) {
+    lastModelAlertInfo = { message, prefs };
+    if (!rootEl) return;
+    const box = rootEl.querySelector('#cca-model-alert');
+    const body = rootEl.querySelector('#cca-model-alert-body');
+    if (!box || !body) return;
+    const targetDesc = [
+      prefs?.modelLabel ? `Modelo: <strong>${escapeHtml(prefs.modelLabel)}</strong>` : '',
+      prefs?.reasoningLabel ? `Raciocínio: <strong>${escapeHtml(prefs.reasoningLabel)}</strong>` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    body.innerHTML =
+      `${escapeHtml(message)}` +
+      (targetDesc ? `<div style="margin-top:4px;">${targetDesc}</div>` : '') +
+      `<div style="margin-top:4px;"><strong>Selecione manualmente o modelo/nível de raciocínio no chat.</strong></div>`;
+    box.style.display = 'block';
+    openPanel();
+  }
+
+  function clearModelSelectionAlert() {
+    lastModelAlertInfo = null;
+    if (!rootEl) return;
+    const box = rootEl.querySelector('#cca-model-alert');
+    if (box) box.style.display = 'none';
+  }
+
+  function closeOpenMenusWithEscape() {
+    try {
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true })
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  async function applyReasoningPreference(targetReasoning) {
+    if (!targetReasoning) return { ok: true };
+    const controls = findReasoningControls();
+    if (!controls.length) {
+      return { ok: false, error: `Controle de raciocínio "${targetReasoning}" não encontrado.` };
+    }
+
+    const current = readReasoningState(controls);
+    if (modelLabelsMatch(current, targetReasoning)) {
+      return { ok: true };
+    }
+
+    const el = controls[0];
+    const toggleMatch = targetReasoning.match(/^(.*):(ON|OFF)$/i);
+    if (toggleMatch) {
+      const wantOn = toggleMatch[2].toUpperCase() === 'ON';
+      const curOn = /:ON$/i.test(current);
+      if (wantOn !== curOn) {
+        el.click();
+        await sleep(350);
+      }
+      const after = readReasoningState(findReasoningControls());
+      if ((wantOn && /:ON$/i.test(after)) || (!wantOn && /:OFF$/i.test(after))) {
+        return { ok: true };
+      }
+      return { ok: false, error: `Não foi possível alternar o raciocínio para "${targetReasoning}".` };
+    }
+
+    // Controle tipo dropdown/menu de nível de raciocínio
+    el.click();
+    await sleep(350);
+    const options = findModelMenuOptions();
+    const match =
+      options.find((o) => normalizeModelKey(o.label) === normalizeModelKey(targetReasoning)) ||
+      options.find((o) => modelLabelsMatch(o.label, targetReasoning));
+    if (match) {
+      match.el.click();
+      await sleep(400);
+      return { ok: true };
+    }
+    closeOpenMenusWithEscape();
+    return { ok: false, error: `Nível de raciocínio "${targetReasoning}" não encontrado.` };
+  }
+
+  async function applySavedModelPreference(pref) {
+    const platform = getModelPlatformKey();
+    if (!platform || !pref || (!pref.modelLabel && !pref.reasoningLabel)) return;
+    if (modelSyncInFlight) return;
+    modelSyncInFlight = true;
+    isAutoSelectingModel = true;
+
+    try {
+      // Aguarda o seletor montar na SPA ao abrir a aba (até 12s)
+      let ready = false;
+      for (let i = 0; i < 30; i++) {
+        const cur = readCurrentModelAndReasoning();
+        if (cur.hasAnyControl) {
+          ready = true;
+          break;
+        }
+        await sleep(400);
+      }
+
+      if (!ready) {
+        showModelSelectionAlert(
+          'Não foi possível localizar o seletor de modelo na página a tempo.',
+          pref
+        );
+        return;
+      }
+
+      const initial = readCurrentModelAndReasoning();
+      const modelAlreadyOk = !pref.modelLabel || modelLabelsMatch(initial.modelLabel, pref.modelLabel);
+      const reasoningAlreadyOk =
+        !pref.reasoningLabel || modelLabelsMatch(initial.reasoningLabel, pref.reasoningLabel);
+
+      if (modelAlreadyOk && reasoningAlreadyOk) {
+        clearModelSelectionAlert();
+        return;
+      }
+
+      if (pref.modelLabel && !modelAlreadyOk) {
+        const modelBtn = findModelSelectorButton();
+        if (!modelBtn) {
+          showModelSelectionAlert('Botão seletor de modelo não encontrado.', pref);
+          return;
+        }
+        modelBtn.click();
+        let options = [];
+        for (let i = 0; i < 6; i++) {
+          await sleep(300);
+          options = findModelMenuOptions();
+          if (options.length > 0) break;
+        }
+        if (options.length === 0) {
+          closeOpenMenusWithEscape();
+          showModelSelectionAlert('O menu de modelos não abriu automaticamente.', pref);
+          return;
+        }
+
+        const targetNorm = normalizeModelKey(pref.modelLabel);
+        const match =
+          options.find((o) => normalizeModelKey(o.label) === targetNorm) ||
+          options.find((o) => modelLabelsMatch(o.label, pref.modelLabel));
+
+        if (!match) {
+          closeOpenMenusWithEscape();
+          showModelSelectionAlert(
+            `Modelo "${pref.modelLabel}" não encontrado na lista disponível.`,
+            pref
+          );
+          return;
+        }
+
+        match.el.click();
+        await sleep(500);
+      }
+
+      if (pref.reasoningLabel) {
+        const rRes = await applyReasoningPreference(pref.reasoningLabel);
+        if (!rRes.ok) {
+          showModelSelectionAlert(rRes.error, pref);
+          return;
+        }
+      }
+
+      await sleep(300);
+      const finalState = readCurrentModelAndReasoning();
+      const finalModelOk =
+        !pref.modelLabel || modelLabelsMatch(finalState.modelLabel, pref.modelLabel);
+      const finalReasoningOk =
+        !pref.reasoningLabel ||
+        !finalState.reasoningLabel ||
+        modelLabelsMatch(finalState.reasoningLabel, pref.reasoningLabel);
+
+      if (!finalModelOk || !finalReasoningOk) {
+        showModelSelectionAlert(
+          'O modelo ou nível de raciocínio selecionado não pôde ser confirmado.',
+          pref
+        );
+        return;
+      }
+
+      clearModelSelectionAlert();
+      dlog('modelo aplicado automaticamente:', finalState);
+    } catch (err) {
+      dlog('applySavedModelPreference erro:', err);
+      showModelSelectionAlert(
+        `Erro ao selecionar modelo automaticamente (${err?.message || 'erro desconhecido'}).`,
+        pref
+      );
+    } finally {
+      isAutoSelectingModel = false;
+      modelSyncInFlight = false;
+    }
+  }
+
+  function scheduleCaptureModelPreference() {
+    const platform = getModelPlatformKey();
+    if (!platform) return;
+    if (modelCaptureTimer) clearTimeout(modelCaptureTimer);
+    modelCaptureTimer = setTimeout(() => {
+      modelCaptureTimer = null;
+      if (isAutoSelectingModel) return;
+      const cur = readCurrentModelAndReasoning();
+      if (!cur.modelLabel && !cur.reasoningLabel) return;
+      saveModelPrefForPlatform(platform, cur);
+      clearModelSelectionAlert();
+    }, 450);
+  }
+
+  function setupModelPreferenceListeners() {
+    const platform = getModelPlatformKey();
+    if (!platform) return;
+
+    document.addEventListener(
+      'click',
+      (e) => {
+        if (!e.isTrusted || isAutoSelectingModel) return;
+        const target = e.target;
+        if (!target || target.closest?.('#cca-root')) return;
+
+        const inMenu = !!target.closest?.(
+          '[role="menu"], [role="listbox"], .cdk-overlay-pane, [data-radix-popper-content-wrapper], mat-menu-panel'
+        );
+        const modelBtn = findModelSelectorButton();
+        const clickedModelBtn = modelBtn && (target === modelBtn || modelBtn.contains(target));
+        const reasoningControls = findReasoningControls();
+        const clickedReasoning = reasoningControls.some(
+          (ctrl) => target === ctrl || ctrl.contains(target)
+        );
+
+        if (inMenu || clickedModelBtn || clickedReasoning) {
+          scheduleCaptureModelPreference();
+        }
+      },
+      true
+    );
+
+    try {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local' || !changes[MODEL_PREFS_KEY]) return;
+        dlog('preferência de modelo atualizada em outra aba');
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  async function initModelSyncOnTabOpen() {
+    const platform = getModelPlatformKey();
+    if (!platform) return;
+    setupModelPreferenceListeners();
+    const allPrefs = await getSavedModelPrefs();
+    const pref = allPrefs[platform];
+    if (pref && (pref.modelLabel || pref.reasoningLabel)) {
+      void applySavedModelPreference(pref);
+    }
   }
 
   function visible(el) {
@@ -2126,7 +2660,6 @@
       }
       const localSend = Array.from(hintedForm.querySelectorAll('button')).find(usable);
       if (localSend) return localSend;
-      return null;
     }
 
     for (const sel of selectors) {
@@ -2176,8 +2709,62 @@
     };
   }
 
+  function focusComposerForEdit(el) {
+    if (!el) return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      try {
+        el.focus();
+      } catch {
+        // ignore
+      }
+    }
+    // Em abas inativas (document.hidden), el.focus() nem sempre dispara
+    // eventos de foco esperados por editores ricos (ProseMirror/Quill/React).
+    if (document.activeElement !== el || pageLikelyBackgrounded()) {
+      try {
+        el.dispatchEvent(new FocusEvent('focus', { bubbles: false, composed: true }));
+        el.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+      } catch {
+        // ignore
+      }
+    }
+    if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
+      try {
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function clearContentEditableSelection(el) {
+    try {
+      const sel = window.getSelection();
+      if (!sel) return;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if ((el.textContent || '').length > 0) {
+        range.deleteContents();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   function insertViaPasteEvent(el, text) {
-    el.focus();
+    focusComposerForEdit(el);
+    clearContentEditableSelection(el);
     const dt = new DataTransfer();
     dt.setData('text/plain', text);
     let evt;
@@ -2191,7 +2778,9 @@
       evt = new Event('paste', { bubbles: true, cancelable: true });
     }
     try {
-      Object.defineProperty(evt, 'clipboardData', { value: dt, configurable: true });
+      if (!evt.clipboardData) {
+        Object.defineProperty(evt, 'clipboardData', { value: dt, configurable: true });
+      }
     } catch {
       // ignore
     }
@@ -2199,22 +2788,32 @@
   }
 
   function insertViaExecCommand(el, text) {
-    el.focus();
+    focusComposerForEdit(el);
     const sel = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    range.collapse(false);
-    sel.removeAllRanges();
-    sel.addRange(range);
-    document.execCommand('selectAll', false, null);
-    document.execCommand('insertText', false, text);
-    el.dispatchEvent(
-      new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: text })
-    );
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    let inserted = false;
+    try {
+      document.execCommand('selectAll', false, null);
+      inserted = document.execCommand('insertText', false, text);
+    } catch {
+      inserted = false;
+    }
+    if (inserted) {
+      el.dispatchEvent(
+        new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: text })
+      );
+    }
+    return inserted;
   }
 
   function insertViaBeforeInput(el, text) {
-    el.focus();
+    focusComposerForEdit(el);
+    clearContentEditableSelection(el);
     el.dispatchEvent(
       new InputEvent('beforeinput', {
         bubbles: true,
@@ -2247,13 +2846,13 @@
   function setComposerText(el, text) {
     if (!el) return false;
 
-    // Garante foco (ProseMirror/Lexical só aceitam com seleção ativa).
+    // Garante foco (ProseMirror/Lexical/Quill exigem foco/seleção mesmo em aba oculta).
     try {
       el.click();
     } catch {
       // ignore
     }
-    el.focus();
+    focusComposerForEdit(el);
 
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
       setNativeValue(el, text);
@@ -2261,26 +2860,23 @@
     }
 
     if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
-      // 1) execCommand insertText (melhor para ProseMirror)
+      // 1) execCommand insertText (melhor para ProseMirror quando a aba tem foco)
       try {
-        insertViaExecCommand(el, text);
+        const execOk = insertViaExecCommand(el, text);
+        if (execOk && composerHasText(el, text)) return true;
       } catch {
         // ignore
       }
-      if (composerHasText(el, text)) return true;
 
-      // 2) evento paste sintético
+      // 2) evento paste sintético (funciona em ProseMirror/Quill mesmo com aba inativa)
       try {
-        // limpa e tenta de novo
-        document.execCommand('selectAll', false, null);
-        document.execCommand('delete', false, null);
         insertViaPasteEvent(el, text);
       } catch {
         // ignore
       }
       if (composerHasText(el, text)) return true;
 
-      // 3) beforeinput
+      // 3) beforeinput + input
       try {
         insertViaBeforeInput(el, text);
       } catch {
@@ -2288,9 +2884,15 @@
       }
       if (composerHasText(el, text)) return true;
 
-      // 4) último recurso visual (pode não habilitar o Send no React)
-      el.focus();
-      el.textContent = text;
+      // 4) fallback estruturado com <p> (preserva esquema ProseMirror/Quill)
+      focusComposerForEdit(el);
+      try {
+        const p = document.createElement('p');
+        p.textContent = text;
+        el.replaceChildren(p);
+      } catch {
+        el.textContent = text;
+      }
       el.dispatchEvent(
         new InputEvent('input', {
           bubbles: true,
@@ -2299,6 +2901,7 @@
           data: text,
         })
       );
+      el.dispatchEvent(new Event('change', { bubbles: true }));
       return composerHasText(el, text);
     }
 
@@ -2476,7 +3079,16 @@
 
       const watchSnapshot = createWatchSnapshot(text, markerCountBeforeInsert);
       const hardStreamingBeforeSubmit = hasHardStreamingSignal();
-      const sendBtn = findSendButton(composer);
+      let sendBtn = findSendButton(composer);
+      if (!sendBtn) {
+        // Em abas em segundo plano, React/Angular/ProseMirror podem atrasar
+        // a habilitação do botão de envio após a inserção do texto.
+        const maxWaitChecks = pageLikelyBackgrounded() ? 5 : 2;
+        for (let i = 0; i < maxWaitChecks && !sendBtn; i++) {
+          await sleep(150);
+          sendBtn = findSendButton(composer);
+        }
+      }
       dlog('sendMessage: inserido OK; sendBtn =', sendBtn ? 'achado' : 'não achado');
       if (sendBtn) {
         sendBtn.click();
@@ -2502,6 +3114,7 @@
         return watchSnapshot;
       }
 
+      focusComposerForEdit(composer);
       pressEnter(composer);
       await sleep(250);
       if (dismissStopGeneratingDialog()) {
@@ -6237,6 +6850,16 @@
             </p>
           </div>
         </div>
+        <div id="cca-model-alert" class="cca-model-alert" style="display:none;" role="alert">
+          <div class="cca-model-alert-header">
+            <span class="cca-model-alert-title">⚠️ Seleção manual de modelo necessária</span>
+            <button type="button" id="cca-model-alert-close" class="cca-btn-mini" title="Fechar alerta">✕</button>
+          </div>
+          <div id="cca-model-alert-body" class="cca-model-alert-body"></div>
+          <div class="cca-model-alert-actions">
+            <button type="button" id="cca-model-alert-retry" class="cca-btn-mini">↻ Tentar novamente</button>
+          </div>
+        </div>
         <div id="cca-status">Configure e clique em Iniciar.</div>
         <div id="cca-count"></div>
         <div id="cca-timer" style="display:none"></div>
@@ -6567,6 +7190,30 @@
         e.stopPropagation();
         toggleNlmSourcesSection();
       });
+    }
+
+    const modelAlertCloseBtn = rootEl.querySelector('#cca-model-alert-close');
+    if (modelAlertCloseBtn) {
+      modelAlertCloseBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        clearModelSelectionAlert();
+      });
+    }
+    const modelAlertRetryBtn = rootEl.querySelector('#cca-model-alert-retry');
+    if (modelAlertRetryBtn) {
+      modelAlertRetryBtn.addEventListener('click', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const platform = getModelPlatformKey();
+        if (!platform) return;
+        const allPrefs = await getSavedModelPrefs();
+        const pref = allPrefs[platform];
+        if (pref) void applySavedModelPreference(pref);
+      });
+    }
+    if (lastModelAlertInfo) {
+      showModelSelectionAlert(lastModelAlertInfo.message, lastModelAlertInfo.prefs);
     }
 
     const connectFolderBtn = rootEl.querySelector('#cca-connect-folder-btn');
@@ -7050,6 +7697,7 @@
     buildUi();
     scanForClassInfo();
     setInterval(runHeartbeat, POLL_MS);
+    void initModelSyncOnTabOpen();
     if (isNotebookLM() || isGemini()) {
       void autoCaptureClipboardPath();
     }
