@@ -871,9 +871,13 @@
     }
   }
 
-  function simulateFullDragDrop(dropTarget, webFiles) {
+  async function simulateFullDragDrop(dropTarget, webFiles) {
     const dt = new DataTransfer();
     for (const wf of webFiles) dt.items.add(wf);
+    try {
+      dt.dropEffect = 'copy';
+      dt.effectAllowed = 'all';
+    } catch (_) {}
 
     const rect = dropTarget.getBoundingClientRect();
     const clientX = rect.left + rect.width / 2;
@@ -889,7 +893,9 @@
     };
 
     dropTarget.dispatchEvent(new DragEvent('dragenter', dragOpts));
+    await sleep(60);
     dropTarget.dispatchEvent(new DragEvent('dragover', dragOpts));
+    await sleep(40);
     dropTarget.dispatchEvent(new DragEvent('drop', dragOpts));
   }
 
@@ -1282,7 +1288,7 @@
     if (dropZone) {
       console.log('[CCA-Bridge] Enviando', webFiles.length, 'arquivo(s) via dropzone fallback:', dropZone);
       __justInjectedTimestamp = Date.now();
-      simulateFullDragDrop(dropZone, webFiles);
+      await simulateFullDragDrop(dropZone, webFiles);
       __armedFiles = null;
       updateArmedDataset(false);
       window.postMessage(
