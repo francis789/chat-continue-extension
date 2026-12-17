@@ -4913,7 +4913,8 @@
         batchCode: batchInfo.batchCode || extractBatchCode(batchInfo.path || state.nlmSourcesPath),
         folderName: batchInfo.folderName || '',
         path: batchInfo.path || state.nlmSourcesPath || '',
-        count: filesData.length
+        count: filesData.length,
+        immediate: Boolean(batchInfo.immediate)
       };
       const bridgeRes = await callMainWorldBridge(bridgeAction, payloadData);
       console.log('[CCA] Resposta do Main World Bridge:', bridgeRes);
