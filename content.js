@@ -1493,15 +1493,28 @@
       .trim();
   }
 
-  function modelLabelsMatch(current, target) {
+  function modelLabelsMatch(current, target, { allowSubstring = false } = {}) {
     const a = normalizeModelKey(current);
     const b = normalizeModelKey(target);
     if (!a || !b) return false;
     if (a === b) return true;
-    // Aceita match se um contém o outro de forma significativa (ex.: "2.5 Pro" vs "Gemini 2.5 Pro")
+    if (!allowSubstring) return false;
+    // Usado apenas ao buscar item correspondente em menus (ex.: "Ajuda no dia a dia 4 Hydrogen" contém "Hydrogen")
     if (b.length >= 2 && a.includes(b)) return true;
     if (a.length >= 2 && b.includes(a)) return true;
     return false;
+  }
+
+  function splitModelAndReasoningSuffix(rawLabel) {
+    const clean = String(rawLabel || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return { modelLabel: '', reasoningLabel: '' };
+    const m = clean.match(
+      /^(.*?)\s+(Baixo|M[eé]dio|Alto|M[aá]ximo|Low|Medium|High|Max|Padr[aã]o|Estendido|Leve|Pesado|Standard|Extended|Light|Heavy)$/i
+    );
+    if (m && m[1].trim()) {
+      return { modelLabel: m[1].trim(), reasoningLabel: m[2].trim() };
+    }
+    return { modelLabel: clean, reasoningLabel: '' };
   }
 
   function findModelSelectorButton() {
@@ -1697,10 +1710,19 @@
   }
 
   function readCurrentModelAndReasoning() {
+    const platform = getModelPlatformKey();
     const modelBtn = findModelSelectorButton();
-    const modelLabel = modelBtn ? cleanElementLabel(modelBtn) : '';
+    const rawModelLabel = modelBtn ? cleanElementLabel(modelBtn) : '';
     const reasoningControls = findReasoningControls();
-    const reasoningLabel = readReasoningState(reasoningControls);
+    let modelLabel = rawModelLabel;
+    let reasoningLabel = readReasoningState(reasoningControls);
+
+    if (platform === 'gemini' && rawModelLabel && !reasoningLabel) {
+      const split = splitModelAndReasoningSuffix(rawModelLabel);
+      modelLabel = split.modelLabel;
+      reasoningLabel = split.reasoningLabel;
+    }
+
     return { modelLabel, reasoningLabel, hasAnyControl: !!(modelBtn || reasoningControls.length) };
   }
 
@@ -1771,6 +1793,67 @@
 
   async function applyReasoningPreference(targetReasoning) {
     if (!targetReasoning) return { ok: true };
+    const platform = getModelPlatformKey();
+
+    if (platform === 'gemini') {
+      const modelBtn = findModelSelectorButton();
+      if (!modelBtn) {
+        return { ok: false, error: 'Botão seletor de modelo do Gemini não encontrado.' };
+      }
+      modelBtn.click();
+      await sleep(350);
+
+      const levelTrigger =
+        document.querySelector('.cdk-overlay-pane gem-menu-item[value="thinking_level"]') ||
+        Array.from(document.querySelectorAll('.cdk-overlay-pane [role="menuitem"]')).find((el) =>
+          /n[ií]vel\s+de\s+racioc[ií]nio|thinking\s+level|reasoning/i.test(cleanElementLabel(el))
+        );
+
+      if (!levelTrigger) {
+        closeOpenMenusWithEscape();
+        return { ok: false, error: `Submenu "Nível de raciocínio" não encontrado para selecionar "${targetReasoning}".` };
+      }
+
+      try {
+        levelTrigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      } catch {
+        // ignore
+      }
+      levelTrigger.click();
+
+      let subOptions = [];
+      for (let i = 0; i < 6; i++) {
+        await sleep(250);
+        const panes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
+        const targetPane = panes.length > 1 ? panes[panes.length - 1] : panes[0];
+        if (!targetPane) continue;
+        const candidates = Array.from(
+          targetPane.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"], button')
+        ).filter((el) => !el.closest('#cca-root') && visible(el));
+        subOptions = candidates
+          .map((el) => ({ el, label: cleanElementLabel(el) }))
+          .filter((o) => o.label && !/n[ií]vel\s+de\s+racioc[ií]nio|thinking\s+level/i.test(o.label));
+        if (subOptions.length > 0) break;
+      }
+
+      const targetNorm = normalizeModelKey(targetReasoning);
+      const match =
+        subOptions.find((o) => normalizeModelKey(o.label).startsWith(targetNorm)) ||
+        subOptions.find((o) => modelLabelsMatch(o.label, targetReasoning, { allowSubstring: true }));
+
+      if (!match) {
+        closeOpenMenusWithEscape();
+        await sleep(150);
+        closeOpenMenusWithEscape();
+        return { ok: false, error: `Nível de raciocínio "${targetReasoning}" não encontrado no submenu.` };
+      }
+
+      match.el.click();
+      await sleep(400);
+      closeOpenMenusWithEscape();
+      return { ok: true };
+    }
+
     const controls = findReasoningControls();
     if (!controls.length) {
       return { ok: false, error: `Controle de raciocínio "${targetReasoning}" não encontrado.` };
@@ -1803,7 +1886,7 @@
     const options = findModelMenuOptions();
     const match =
       options.find((o) => normalizeModelKey(o.label) === normalizeModelKey(targetReasoning)) ||
-      options.find((o) => modelLabelsMatch(o.label, targetReasoning));
+      options.find((o) => modelLabelsMatch(o.label, targetReasoning, { allowSubstring: true }));
     if (match) {
       match.el.click();
       await sleep(400);
@@ -1872,7 +1955,7 @@
         const targetNorm = normalizeModelKey(pref.modelLabel);
         const match =
           options.find((o) => normalizeModelKey(o.label) === targetNorm) ||
-          options.find((o) => modelLabelsMatch(o.label, pref.modelLabel));
+          options.find((o) => modelLabelsMatch(o.label, pref.modelLabel, { allowSubstring: true }));
 
         if (!match) {
           closeOpenMenusWithEscape();
@@ -1887,7 +1970,7 @@
         await sleep(500);
       }
 
-      if (pref.reasoningLabel) {
+      if (pref.reasoningLabel && !reasoningAlreadyOk) {
         const rRes = await applyReasoningPreference(pref.reasoningLabel);
         if (!rRes.ok) {
           showModelSelectionAlert(rRes.error, pref);
@@ -1901,7 +1984,6 @@
         !pref.modelLabel || modelLabelsMatch(finalState.modelLabel, pref.modelLabel);
       const finalReasoningOk =
         !pref.reasoningLabel ||
-        !finalState.reasoningLabel ||
         modelLabelsMatch(finalState.reasoningLabel, pref.reasoningLabel);
 
       if (!finalModelOk || !finalReasoningOk) {
