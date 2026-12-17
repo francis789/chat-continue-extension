@@ -1482,12 +1482,28 @@
       ) {
         return btn;
       }
-      // Ícone quadrado de stop sem label útil (ChatGPT)
+      // Ícone quadrado de stop sem label útil (ChatGPT) ou mat-icon stop (Gemini)
       if (
-        btn.querySelector('svg') &&
-        (btn.closest('form') || btn.closest('[class*="composer"]')) &&
-        /stop|square|rect/i.test(btn.innerHTML) &&
-        !/send|enviar|submit/i.test(t)
+        (btn.querySelector('svg') &&
+          (btn.closest('form') || btn.closest('[class*="composer"]')) &&
+          /stop|square|rect/i.test(btn.innerHTML) &&
+          !/send|enviar|submit/i.test(t)) ||
+        (isGemini() &&
+          !btn.closest('#cca-root') &&
+          !/send|enviar|submit|voice|voz|ditar|dictate|mic/i.test(t) &&
+          (() => {
+            const icon = btn.querySelector('mat-icon');
+            if (!icon) return false;
+            const name = (
+              icon.getAttribute('data-mat-icon-name') ||
+              icon.getAttribute('fonticon') ||
+              icon.textContent ||
+              ''
+            )
+              .trim()
+              .toLowerCase();
+            return name === 'stop' || name === 'stop_circle';
+          })())
       ) {
         // Heurística fraca — só se send-button sumiu
         if (!document.querySelector('button[data-testid="send-button"]')) return btn;
@@ -1499,6 +1515,14 @@
   /** Sinais confiáveis: só existem no DOM enquanto a IA realmente gera. */
   function hasHardStreamingSignal() {
     if (findStopButton()) return true;
+    if (isGemini()) {
+      const responses = document.querySelectorAll('model-response');
+      const lastMr = responses.length ? responses[responses.length - 1] : null;
+      if (lastMr) {
+        const footer = lastMr.querySelector('.response-footer');
+        if (footer && !footer.classList.contains('complete')) return true;
+      }
+    }
     return !!document.querySelector('.result-streaming, [data-is-streaming="true"]');
   }
 
@@ -3005,7 +3029,18 @@
     }
 
     const sendReady = isSendButtonReady();
-    const stableEnough = replyStableFor(2000) || state.stableTicks >= 5;
+    // No Gemini, modelos com raciocínio (thinking) podem manter o texto do
+    // model-response estável por vários segundos antes de concluir o footer.
+    const geminiPendingFooter =
+      isGemini() &&
+      (() => {
+        const responses = document.querySelectorAll('model-response');
+        const lastMr = responses.length ? responses[responses.length - 1] : null;
+        return !!lastMr && !lastMr.querySelector('.response-footer.complete');
+      })();
+    const stableEnough = geminiPendingFooter
+      ? replyStableFor(12000)
+      : replyStableFor(2000) || state.stableTicks >= 5;
     const finishedByStop =
       state.sawHardStreaming && state.phase === 'streaming' && !gen && elapsed >= 2500;
     // Não exige sendReady: ChatGPT com composer vazio mostra o botão de voz,
