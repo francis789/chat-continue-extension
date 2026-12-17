@@ -1509,7 +1509,7 @@
     const clean = String(rawLabel || '').replace(/\s+/g, ' ').trim();
     if (!clean) return { modelLabel: '', reasoningLabel: '' };
     const m = clean.match(
-      /^(.*?)\s+(Baixo|M[eé]dio|Alto|M[aá]ximo|Low|Medium|High|Max|Padr[aã]o|Estendido|Leve|Pesado|Standard|Extended|Light|Heavy)$/i
+      /^(.*?)\s*(Baixo|M[eé]dio|Alto|M[aá]ximo|Low|Medium|High|Max|Padr[aã]o|Estendido|Leve|Pesado|Standard|Extended|Light|Heavy)$/i
     );
     if (m && m[1].trim()) {
       return { modelLabel: m[1].trim(), reasoningLabel: m[2].trim() };
@@ -1896,9 +1896,16 @@
     return { ok: false, error: `Nível de raciocínio "${targetReasoning}" não encontrado.` };
   }
 
-  async function applySavedModelPreference(pref) {
+  async function applySavedModelPreference(rawPref) {
     const platform = getModelPlatformKey();
-    if (!platform || !pref || (!pref.modelLabel && !pref.reasoningLabel)) return;
+    if (!platform || !rawPref || (!rawPref.modelLabel && !rawPref.reasoningLabel)) return;
+    let pref = rawPref;
+    if (platform === 'gemini' && pref.modelLabel && !pref.reasoningLabel) {
+      const split = splitModelAndReasoningSuffix(pref.modelLabel);
+      if (split.reasoningLabel) {
+        pref = { ...pref, modelLabel: split.modelLabel, reasoningLabel: split.reasoningLabel };
+      }
+    }
     if (modelSyncInFlight) return;
     modelSyncInFlight = true;
     isAutoSelectingModel = true;
