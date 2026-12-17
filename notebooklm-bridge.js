@@ -263,6 +263,7 @@
   let __pendingAutoInjectOnClick = false;
   let __programmaticUploadFiles = null;
   let __programmaticTimer = null;
+  let __floatingUploadInProgress = false;
 
   function updateArmedDataset(isArmed) {
     try {
@@ -392,6 +393,24 @@
           fileNames: names,
           manualInput: true
         }, '*');
+      }
+    } catch (_) {}
+  }, true);
+
+  document.addEventListener('click', (e) => {
+    try {
+      const floatingBtn = e.target?.closest?.('#cca-gemini-attach-btn');
+      if (!floatingBtn) return;
+      if (__floatingUploadInProgress) return;
+      if (__armedFiles && __armedFiles.length > 0) {
+        __floatingUploadInProgress = true;
+        if (document.documentElement?.dataset) {
+          document.documentElement.dataset.ccaNlmFloatingHandled = String(Date.now());
+        }
+        const filesToSend = __armedFiles;
+        void executeImmediateDropUpload(filesToSend, getOpenDialog()).finally(() => {
+          __floatingUploadInProgress = false;
+        });
       }
     } catch (_) {}
   }, true);
@@ -1215,7 +1234,12 @@
     let modal = dialogHint || getOpenDialog();
     if (!modal) {
       modal = await ensureOpenSourcesDialog();
-      if (modal) await sleep(180);
+      if (modal) {
+        for (let i = 0; i < 10; i++) {
+          if (modal.querySelector('button[xapscottyuploadertrigger], [xapfileselectortrigger]')) break;
+          await sleep(60);
+        }
+      }
     }
 
     // 1. Aciona programaticamente o trigger do NotebookLM com __programmaticUploadFiles ativo

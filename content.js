@@ -4170,6 +4170,42 @@
     }
   }
 
+  let isPreloadingNlm = false;
+  let lastPreloadedNlmPath = '';
+
+  function preloadNotebookLMFiles(targetPath) {
+    if (!targetPath || !isValidSourceTarget(targetPath) || !isNotebookLM() || !isNotebookLMNotebookPage()) return;
+    const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
+    if (isPreloadingNlm) return;
+    if (lastPreloadedNlmPath === targetPath && isBridgeArmed) return;
+
+    isPreloadingNlm = true;
+    lastPreloadedNlmPath = targetPath;
+    const batchCode = extractBatchCode(targetPath);
+
+    try {
+      chrome.runtime.sendMessage({ type: 'cca-read-folder-files', path: targetPath }, async (res) => {
+        isPreloadingNlm = false;
+        if (!res?.ok || !Array.isArray(res.files) || !res.files.length) return;
+        const resolvedBatchCode = extractBatchCode(res.folderName || batchCode) || res.folderName || batchCode;
+        callMainWorldBridge('update_batch_info', {
+          batchCode: resolvedBatchCode,
+          folderName: res.folderName || resolvedBatchCode,
+          path: targetPath,
+          count: res.files.length
+        });
+        await uploadFilesToNotebookLM(res.files, 'file', {
+          batchCode: resolvedBatchCode,
+          folderName: res.folderName || resolvedBatchCode,
+          path: targetPath,
+          immediate: false
+        });
+      });
+    } catch (_) {
+      isPreloadingNlm = false;
+    }
+  }
+
   async function autoCaptureClipboardPath() {
     if (!isNotebookLM() && !isGemini()) return;
     try {
@@ -4230,7 +4266,11 @@
         checkAndUpdateInputForPath(clean, true);
       }
 
-      // Só prepara/destaca o botão no modal do NotebookLM se envio automático estiver ativo e o modal de fontes já estiver aberto!
+      if (isNotebookLM() && isNotebookLMNotebookPage()) {
+        preloadNotebookLMFiles(clean);
+      }
+
+      // Só prepara/destaca o botão no modal do NotebookLM se o modal de fontes já estiver aberto!
       const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
       if (
         isNotebookLM() &&
@@ -4482,6 +4522,11 @@
 
   async function handleGeminiAttachFromClipboard() {
     if (geminiAttachBusy) return;
+    // Se o bridge MAIN world já assumiu o clique síncrono com os arquivos pré-carregados, evita duplicar o envio
+    const handledAt = Number(document.documentElement.dataset?.ccaNlmFloatingHandled || 0);
+    if (isNotebookLM() && handledAt && Date.now() - handledAt < 1200) {
+      return;
+    }
     geminiAttachBusy = true;
     clearTimeout(geminiAttachFeedbackTimer);
     const btn = document.getElementById('cca-gemini-attach-btn');
@@ -4638,6 +4683,12 @@
 
       btn.appendChild(iconSpan);
       btn.appendChild(labelSpan);
+
+      btn.addEventListener('pointerenter', () => {
+        if (isNotebookLM() || isGemini()) {
+          void autoCaptureClipboardPath();
+        }
+      });
 
       btn.addEventListener('click', (e) => {
         e.preventDefault();
@@ -6624,6 +6675,9 @@
       }
       if (isGeminiApp() || isNotebookLM()) {
         ensureGeminiAttachButton();
+      }
+      if (isNotebookLM() && isNotebookLMNotebookPage() && isValidSourceTarget(state.nlmSourcesPath)) {
+        preloadNotebookLMFiles(state.nlmSourcesPath);
       }
       void autoCaptureClipboardPath();
     }
