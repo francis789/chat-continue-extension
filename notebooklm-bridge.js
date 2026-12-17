@@ -261,6 +261,8 @@
 
   let __justInjectedTimestamp = 0;
   let __pendingAutoInjectOnClick = false;
+  let __programmaticUploadFiles = null;
+  let __programmaticTimer = null;
 
   function updateArmedDataset(isArmed) {
     try {
@@ -271,10 +273,92 @@
   }
 
   function installNativeHooks() {
+    if (!window.__ccaInputClickHooked) {
+      window.__ccaInputClickHooked = true;
+      const origInputClick = HTMLInputElement.prototype.click;
+      HTMLInputElement.prototype.click = function () {
+        if (this.type === 'file' && __programmaticUploadFiles && __programmaticUploadFiles.length > 0) {
+          console.log('[CCA-Bridge] Upload programático: input[type="file"].click() interceptado!', this);
+          const filesToInject = __programmaticUploadFiles;
+          __programmaticUploadFiles = null;
+          clearTimeout(__programmaticTimer);
+          __armedFiles = null;
+          updateArmedDataset(false);
+          __justInjectedTimestamp = Date.now();
+          setFilesOnInput(this, filesToInject);
+          window.postMessage(
+            {
+              type: 'CCA_NLM_UPLOAD_CONFIRMED',
+              count: filesToInject.length,
+              fileNames: filesToInject.map((f) => f.name),
+              method: 'file_input'
+            },
+            '*'
+          );
+          return;
+        }
+        return origInputClick.apply(this, arguments);
+      };
+    }
+
+    if (!window.__ccaInputShowPickerHooked && typeof HTMLInputElement.prototype.showPicker === 'function') {
+      window.__ccaInputShowPickerHooked = true;
+      const origShowPicker = HTMLInputElement.prototype.showPicker;
+      HTMLInputElement.prototype.showPicker = function () {
+        if (this.type === 'file' && __programmaticUploadFiles && __programmaticUploadFiles.length > 0) {
+          console.log('[CCA-Bridge] Upload programático: input[type="file"].showPicker() interceptado!', this);
+          const filesToInject = __programmaticUploadFiles;
+          __programmaticUploadFiles = null;
+          clearTimeout(__programmaticTimer);
+          __armedFiles = null;
+          updateArmedDataset(false);
+          __justInjectedTimestamp = Date.now();
+          setFilesOnInput(this, filesToInject);
+          window.postMessage(
+            {
+              type: 'CCA_NLM_UPLOAD_CONFIRMED',
+              count: filesToInject.length,
+              fileNames: filesToInject.map((f) => f.name),
+              method: 'file_input'
+            },
+            '*'
+          );
+          return;
+        }
+        return origShowPicker.apply(this, arguments);
+      };
+    }
+
     if (!window.__ccaPickerHooked && typeof window.showOpenFilePicker === 'function') {
       window.__ccaPickerHooked = true;
       const origPicker = window.showOpenFilePicker;
       window.showOpenFilePicker = async function (opts) {
+        if (__programmaticUploadFiles && __programmaticUploadFiles.length > 0) {
+          console.log('[CCA-Bridge] Upload programático: window.showOpenFilePicker() interceptado!', opts);
+          const filesToInject = __programmaticUploadFiles;
+          __programmaticUploadFiles = null;
+          clearTimeout(__programmaticTimer);
+          __armedFiles = null;
+          updateArmedDataset(false);
+          __justInjectedTimestamp = Date.now();
+          window.postMessage(
+            {
+              type: 'CCA_NLM_UPLOAD_CONFIRMED',
+              count: filesToInject.length,
+              fileNames: filesToInject.map((f) => f.name),
+              method: 'file_picker_api'
+            },
+            '*'
+          );
+          return filesToInject.map((wf) => ({
+            kind: 'file',
+            name: wf.name,
+            getFile: async () => wf,
+            isSameEntry: async () => false,
+            queryPermission: async () => 'granted',
+            requestPermission: async () => 'granted'
+          }));
+        }
         const res = await origPicker.apply(this, arguments);
         if (Array.isArray(res) && res.length > 0) {
           const names = res.map((h) => h?.name).filter(Boolean);
@@ -1120,48 +1204,50 @@
       throw new Error('Nenhum arquivo para anexar.');
     }
 
-    const modal = dialogHint || getOpenDialog();
-    const sidebarDz = document.querySelector('.xap-uploader-dropzone.sources-list-dropzone');
-    const sidebarVisible = sidebarDz && sidebarDz.getBoundingClientRect().width > 0 && sidebarDz.getBoundingClientRect().height > 0;
+    installNativeHooks();
 
-    let dropZone = null;
-    if (modal) {
-      dropZone = modal.querySelector('.xap-uploader-dropzone.drop-zone, .xap-uploader-dropzone') || findDropZone(modal);
-    } else if (sidebarVisible) {
-      dropZone = sidebarDz;
+    let modal = dialogHint || getOpenDialog();
+    if (!modal) {
+      modal = await ensureOpenSourcesDialog();
+      if (modal) await sleep(180);
     }
 
-    if (!dropZone) {
-      const opened = await ensureOpenSourcesDialog();
-      if (opened) {
-        await sleep(200);
-        dropZone = opened.querySelector('.xap-uploader-dropzone.drop-zone, .xap-uploader-dropzone') || findDropZone(opened);
+    // 1. Aciona programaticamente o trigger do NotebookLM com __programmaticUploadFiles ativo
+    //    (sem destacar o botão e sem afetar cliques manuais do usuário em "Enviar arquivos").
+    const uploadBtn =
+      modal?.querySelector('button[xapscottyuploadertrigger], [xapfileselectortrigger]') ||
+      findUploadButton(modal) ||
+      findUploadButton(document.querySelector('.cdk-overlay-container'));
+
+    if (uploadBtn) {
+      console.log('[CCA-Bridge] Iniciando envio programático de', webFiles.length, 'arquivo(s) via trigger do NotebookLM...');
+      __programmaticUploadFiles = webFiles;
+      clearTimeout(__programmaticTimer);
+      __programmaticTimer = setTimeout(() => {
+        __programmaticUploadFiles = null;
+      }, 2000);
+
+      // Dispara apenas um clique simples para não acionar múltiplos seletores nativos
+      if (typeof uploadBtn.click === 'function') {
+        uploadBtn.click();
+      } else {
+        uploadBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: window }));
       }
-    }
+      await sleep(220);
 
-    if (dropZone) {
-      console.log('[CCA-Bridge] Enviando', webFiles.length, 'arquivo(s) diretamente via dropzone:', dropZone);
-      __justInjectedTimestamp = Date.now();
-      simulateFullDragDrop(dropZone, webFiles);
-      __armedFiles = null;
-      updateArmedDataset(false);
-      window.postMessage(
-        {
-          type: 'CCA_NLM_UPLOAD_CONFIRMED',
+      if (__programmaticUploadFiles === null) {
+        return {
+          ok: true,
+          method: 'file_input',
           count: webFiles.length,
-          fileNames: webFiles.map((f) => f.name),
-          method: 'drag_and_drop'
-        },
-        '*'
-      );
-      return {
-        ok: true,
-        method: 'drag_and_drop',
-        count: webFiles.length,
-        fileNames: webFiles.map((f) => f.name)
-      };
+          fileNames: webFiles.map((f) => f.name)
+        };
+      }
+      __programmaticUploadFiles = null;
+      clearTimeout(__programmaticTimer);
     }
 
+    // 2. Fallback: input[type="file"] direto no DOM
     const fileInput = findAnyFileInput(modal || document);
     if (fileInput) {
       console.log('[CCA-Bridge] Enviando via fileInput fallback:', fileInput);
@@ -1181,6 +1267,36 @@
       return {
         ok: true,
         method: 'file_input',
+        count: webFiles.length,
+        fileNames: webFiles.map((f) => f.name)
+      };
+    }
+
+    // 3. Fallback: dropzone
+    const sidebarDz = document.querySelector('.xap-uploader-dropzone.sources-list-dropzone');
+    const dropZone =
+      modal?.querySelector('.xap-uploader-dropzone.drop-zone, .xap-uploader-dropzone') ||
+      findDropZone(modal) ||
+      sidebarDz;
+
+    if (dropZone) {
+      console.log('[CCA-Bridge] Enviando', webFiles.length, 'arquivo(s) via dropzone fallback:', dropZone);
+      __justInjectedTimestamp = Date.now();
+      simulateFullDragDrop(dropZone, webFiles);
+      __armedFiles = null;
+      updateArmedDataset(false);
+      window.postMessage(
+        {
+          type: 'CCA_NLM_UPLOAD_CONFIRMED',
+          count: webFiles.length,
+          fileNames: webFiles.map((f) => f.name),
+          method: 'drag_and_drop'
+        },
+        '*'
+      );
+      return {
+        ok: true,
+        method: 'drag_and_drop',
         count: webFiles.length,
         fileNames: webFiles.map((f) => f.name)
       };
