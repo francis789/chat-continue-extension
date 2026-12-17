@@ -2202,7 +2202,7 @@
   /** Sinais confiáveis: só existem no DOM enquanto a IA realmente gera. */
   function hasHardStreamingSignal() {
     if (findStopButton()) return true;
-    if (isGemini()) {
+    if (isGemini() && !pageLikelyBackgrounded()) {
       const responses = document.querySelectorAll('model-response');
       const lastMr = responses.length ? responses[responses.length - 1] : null;
       if (lastMr) {
@@ -2298,12 +2298,26 @@
     return getLastAssistantReplyInfo().element;
   }
 
+  function getReadableText(el) {
+    if (!el) return '';
+    const inner = (el.innerText || '').trim();
+    const content = (el.textContent || '').trim();
+    // Em abas em segundo plano (ex.: Gemini), elementos sem layout/paint
+    // podem retornar innerText vazio ou apenas o cabeçalho ("O Gemini disse")
+    // enquanto textContent já contém toda a resposta.
+    if (!inner) return content;
+    if (pageLikelyBackgrounded() && content.length > inner.length + 40) {
+      return content;
+    }
+    return inner;
+  }
+
   /** Snapshot da última resposta — texto e nó, para detectar respostas muito rápidas. */
   function getLastReplySnapshot() {
     const info = getLastAssistantReplyInfo();
     const reply = info.element;
     if (reply) {
-      const t = (reply.innerText || '').trim();
+      const t = getReadableText(reply);
       return {
         element: reply,
         signature: t ? `${t.length}:${t.slice(-80)}` : '',
@@ -2314,7 +2328,7 @@
     // Genérico: texto do conteúdo principal (painel fica fora do <main>).
     const main = document.querySelector('main, [role="main"]');
     if (main && !main.contains(document.getElementById('cca-root'))) {
-      const t = (main.innerText || '').trim();
+      const t = getReadableText(main);
       return {
         element: main,
         signature: t ? `${t.length}:${t.slice(-80)}` : '',
@@ -2392,14 +2406,14 @@
         !all.some((parent) => parent !== node && parent.contains?.(node))
     );
     return unique.reduce((total, node) => {
-      const text = String(node.innerText || node.textContent || '').toLocaleLowerCase();
+      const text = getReadableText(node).toLocaleLowerCase();
       const matches = hasClosing ? text === visibleText : text.startsWith(visibleText);
       return total + (matches ? 1 : 0);
     }, 0);
   }
 
   function markerCountsInElement(root, markers = parseMarkerStrings()) {
-    const text = root ? root.innerText || root.textContent || '' : '';
+    const text = getReadableText(root);
     const literal = markerCountsIn(text, markers);
     return literal.map((item) => ({
       marker: item.marker,
@@ -2602,10 +2616,10 @@
     if (!needle || !needle.trim()) return 0;
     const body = document.body;
     if (!body) return 0;
-    let count = countIn(body.innerText || '', needle);
+    let count = countIn(getReadableText(body), needle);
     const panel = document.getElementById('cca-root');
     if (panel) {
-      count -= countIn(panel.innerText || '', needle);
+      count -= countIn(getReadableText(panel), needle);
     }
     return Math.max(0, count);
   }
@@ -2632,7 +2646,7 @@
     // interface sem seletor conhecido, mantém a contagem da conversa como
     // fallback para não quebrar os sites já suportados.
     const reply = getLastAssistantReplyElement();
-    if (reply && !countIn(reply.innerText || '', state.stopText)) return false;
+    if (reply && !countIn(getReadableText(reply), state.stopText)) return false;
 
     dlog('texto de parada detectado', {
       text: state.stopText,
@@ -2654,7 +2668,7 @@
     if (!stopTextActive()) return false;
     const needle = state.stopText;
     const reply = getLastAssistantReplyElement();
-    if (reply) return countIn(reply.innerText || '', needle) > 0;
+    if (reply) return countIn(getReadableText(reply), needle) > 0;
     return countStopText() > (state.stopTextBaseline ?? 0);
   }
 
@@ -3800,6 +3814,7 @@
     // model-response estável por vários segundos antes de concluir o footer.
     const geminiPendingFooter =
       isGemini() &&
+      !pageLikelyBackgrounded() &&
       (() => {
         const responses = document.querySelectorAll('model-response');
         const lastMr = responses.length ? responses[responses.length - 1] : null;
