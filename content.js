@@ -1127,8 +1127,69 @@
   }
 
   /**
+   * Extrai código de lote padronizado (ex.: CON-9BSL36, MAP-T8MW4U, CLS-GFP95M, SUM-A1B2C3).
+   */
+  function extractBatchCodeToken(text) {
+    if (!text || typeof text !== 'string') return '';
+    const matches = [];
+    const rx = /(?:^|[^A-Za-z0-9])([A-Z]{2,6}-[A-Z0-9]{5,12})(?=$|[^A-Za-z0-9])/g;
+    let m;
+    while ((m = rx.exec(text)) !== null) {
+      matches.push(m[1]);
+    }
+    if (matches.length > 0) {
+      return matches[matches.length - 1];
+    }
+    return '';
+  }
+
+  /**
+   * Converte URI file://, vscode://file/ ou cursor://file/ em caminho local decodificado.
+   */
+  function uriToLocalPath(raw) {
+    const clean = String(raw || '').trim().replace(/^["']|["']$/g, '');
+    if (/^file:\/\//i.test(clean)) {
+      try {
+        const u = new URL(clean);
+        let p = decodeURIComponent(u.pathname || '');
+        if (/^\/[a-zA-Z]:[\\/]/.test(p)) p = p.slice(1);
+        if (u.host && u.host.toLowerCase() !== 'localhost') {
+          p = `//${u.host}${p}`;
+        }
+        return p;
+      } catch (_) {
+        return '';
+      }
+    }
+    const ideMatch = clean.match(/^(?:vscode|cursor|windsurf):\/\/file(\/.*)$/i);
+    if (ideMatch) {
+      try {
+        let p = decodeURIComponent(ideMatch[1]);
+        if (/^\/[a-zA-Z]:[\\/]/.test(p)) p = p.slice(1);
+        return p;
+      } catch (_) {
+        return ideMatch[1];
+      }
+    }
+    return '';
+  }
+
+  function stripTrailingFilename(pathStr) {
+    const clean = String(pathStr || '').trim().replace(/[\\/]+$/, '');
+    if (!clean) return '';
+    const normalized = clean.replace(/\\/g, '/');
+    if (/\.[a-zA-Z0-9]{1,5}$/.test(normalized)) {
+      const idx = normalized.lastIndexOf('/');
+      if (idx > 0) {
+        return clean.slice(0, idx);
+      }
+    }
+    return clean;
+  }
+
+  /**
    * Valida se a string representa estritamente um caminho de pasta válido do Windows ou Linux.
-   * Rejeita textos comuns, frases, URLs, tags ou termos copiados (ex: "QIA- =INGLÊS=").
+   * Rejeita textos comuns, frases, URLs HTTP, tags ou termos copiados (ex: "QIA- =INGLÊS=").
    */
   function isValidFolderPath(path) {
     if (!path || typeof path !== 'string') return false;
@@ -1162,9 +1223,91 @@
     return false;
   }
 
+  /**
+   * Resolve um caminho local, link (file://, http(s)://, vscode://) ou código de lote
+   * da área de transferência em { targetPath, batchCode, fromLink }.
+   */
+  function resolveClipboardTarget(rawText) {
+    if (!rawText || typeof rawText !== 'string') return null;
+    const clean = rawText.trim().replace(/^["']|["']$/g, '');
+    if (!clean || clean.includes('\n') || clean.includes('\r') || clean.length > 1000) return null;
+
+    // 1. Links file:// ou IDE (vscode://file/...)
+    const localFromUri = uriToLocalPath(clean);
+    if (localFromUri && isValidFolderPath(localFromUri)) {
+      const folderPath = stripTrailingFilename(localFromUri) || localFromUri;
+      const batchFromFull = extractBatchCodeToken(localFromUri);
+      const parts = folderPath.replace(/\\/g, '/').split('/').filter(Boolean);
+      const batchCode = batchFromFull || parts[parts.length - 1] || '';
+      return { targetPath: folderPath, batchCode, fromLink: true };
+    }
+
+    // 2. Links http:// ou https:// (ou outros links com query/path)
+    if (/^https?:\/\//i.test(clean)) {
+      try {
+        const u = new URL(clean);
+        for (const param of ['path', 'pasta', 'dir', 'folder', 'caminho', 'target']) {
+          const val = u.searchParams.get(param);
+          if (val) {
+            const decoded = decodeURIComponent(val).trim().replace(/^["']|["']$/g, '');
+            const nestedUri = uriToLocalPath(decoded) || decoded;
+            if (isValidFolderPath(nestedUri)) {
+              const folderPath = stripTrailingFilename(nestedUri) || nestedUri;
+              const parts = folderPath.replace(/\\/g, '/').split('/').filter(Boolean);
+              const batchCode = extractBatchCodeToken(nestedUri) || parts[parts.length - 1] || '';
+              return { targetPath: folderPath, batchCode, fromLink: true };
+            }
+          }
+        }
+        for (const param of ['lote', 'batch', 'codigo', 'code']) {
+          const val = u.searchParams.get(param);
+          if (val) {
+            const trimmed = val.trim();
+            const token = extractBatchCodeToken(trimmed);
+            if (token) {
+              return { targetPath: token, batchCode: token, fromLink: true };
+            }
+            if (/^[A-Za-z0-9_-]{3,40}$/.test(trimmed)) {
+              return { targetPath: trimmed, batchCode: trimmed, fromLink: true };
+            }
+          }
+        }
+        const urlToken =
+          extractBatchCodeToken(decodeURIComponent(u.pathname || '')) ||
+          extractBatchCodeToken(decodeURIComponent(u.hash || '')) ||
+          extractBatchCodeToken(decodeURIComponent(u.search || ''));
+        if (urlToken) {
+          return { targetPath: urlToken, batchCode: urlToken, fromLink: true };
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    // 3. Caminho de pasta/arquivo local (Windows/Linux)
+    if (isValidFolderPath(clean)) {
+      const folderPath = stripTrailingFilename(clean) || clean;
+      const parts = folderPath.replace(/\\/g, '/').split('/').filter(Boolean);
+      const batchCode = extractBatchCodeToken(clean) || parts[parts.length - 1] || '';
+      return { targetPath: folderPath, batchCode, fromLink: false };
+    }
+
+    // 4. Código de lote isolado ou nome de arquivo COMANDO (ex.: CON-9BSL36)
+    const standaloneToken = extractBatchCodeToken(clean);
+    if (standaloneToken && (clean === standaloneToken || /^COMANDO[\s_-]+/i.test(clean))) {
+      return { targetPath: standaloneToken, batchCode: standaloneToken, fromLink: false };
+    }
+
+    return null;
+  }
+
+  function isValidSourceTarget(value) {
+    return Boolean(resolveClipboardTarget(value));
+  }
+
   function checkAndUpdateInputForPath(targetPath, force = false) {
-    if (!targetPath || !isValidFolderPath(targetPath)) return;
-    const clean = targetPath.trim().replace(/^["']|["']$/g, '');
+    const resolved = resolveClipboardTarget(targetPath);
+    if (!resolved) return;
+    const clean = resolved.targetPath;
     if (!clean || clean.includes('\n') || clean.includes('\r') || clean.length > 500) return;
     if (!force && clean === lastProcessedPathForInput) return;
 
@@ -1212,6 +1355,10 @@
 
   function isGemini() {
     return /gemini\.google\.com$|aistudio\.google\.com$/.test(host());
+  }
+
+  function isGeminiApp() {
+    return /gemini\.google\.com$/.test(host());
   }
 
   function isDeepSeek() {
@@ -2354,19 +2501,29 @@
       }
     }
 
-    // NotebookLM: checa mudança de URL e garante que o botão do modal fique destacado se o modal estiver aberto
-    if (isNotebookLM()) {
+    // NotebookLM e Gemini: checa mudança de URL, mantém botão flutuante do Gemini e destaque no NotebookLM
+    if (isNotebookLM() || isGemini()) {
       if (location.href !== lastObservedUrl) {
         lastObservedUrl = location.href;
-        dlog('runHeartbeat: URL alterada no NotebookLM para:', lastObservedUrl);
+        dlog('runHeartbeat: URL alterada para:', lastObservedUrl);
         void autoCaptureClipboardPath();
-      } else if (state.autoUploadFiles && isNotebookLMNotebookPage() && state.nlmSourcesPath && !userCancelledModalUpload && !userDismissedModal) {
+      } else if (
+        isNotebookLM() &&
+        state.autoUploadFiles &&
+        isNotebookLMNotebookPage() &&
+        state.nlmSourcesPath &&
+        !userCancelledModalUpload &&
+        !userDismissedModal
+      ) {
         const dialog = getNotebookLMOpenDialog();
         const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
         if (dialog && !isBridgeArmed) {
           void autoArmAndHighlightModalUpload(state.nlmSourcesPath, true);
         }
       }
+    }
+    if (isGeminiApp()) {
+      ensureGeminiAttachButton();
     }
 
     // Resolve primeiro os awaits internos que estariam throttled na aba oculta.
@@ -3748,15 +3905,19 @@
   }
 
   function extractBatchCode(path) {
-    if (!path || !isValidFolderPath(path)) return '';
-    const clean = String(path).trim().replace(/^[\\/"']+|[\\/"']+$/g, '');
+    if (!path) return '';
+    const resolved = resolveClipboardTarget(path);
+    if (resolved?.batchCode) return resolved.batchCode;
+    const token = extractBatchCodeToken(String(path));
+    if (token) return token;
+    const clean = stripTrailingFilename(String(path).trim().replace(/^[\\/"']+|[\\/"']+$/g, ''));
     const parts = clean.split(/[/\\]/).filter(Boolean);
     return parts[parts.length - 1] || '';
   }
 
   function syncNlmDataset() {
     try {
-      const isPathValid = isValidFolderPath(state.nlmSourcesPath);
+      const isPathValid = isValidSourceTarget(state.nlmSourcesPath);
       const batchCode = isPathValid ? extractBatchCode(state.nlmSourcesPath || '') : '';
       if (document.documentElement.dataset) {
         document.documentElement.dataset.ccaNlmBatchCode = batchCode;
@@ -3772,38 +3933,46 @@
     const addonBtn = rootEl?.querySelector('#cca-add-sources-manual');
     const panelBatchCode = rootEl?.querySelector('#cca-panel-batch-code');
     const targetPath = (path || state.nlmSourcesPath || '').trim();
-    const isPathValid = isValidFolderPath(targetPath);
+    const isPathValid = isValidSourceTarget(targetPath);
     const batchCode = isPathValid ? extractBatchCode(targetPath) : '';
+    const destLabel = isGemini() ? 'ao Gemini' : 'ao NotebookLM';
     syncNlmDataset();
 
     if (panelBatchCode) {
       panelBatchCode.textContent = isPathValid ? (batchCode || 'Nenhum') : 'Nenhuma';
     }
+    updateGeminiAttachButtonState(isPathValid ? batchCode : '', isPathValid ? targetPath : '');
 
     if (highlight && isPathValid) {
       pasteBtn?.classList.add('cca-btn-highlighted');
       addonBtn?.classList.add('cca-btn-highlighted');
       if (pasteBtn) {
         pasteBtn.innerHTML = `📁 Enviar Arquivos: <strong>${escapeHtml(batchCode || targetPath)}</strong> ⬆️`;
-        pasteBtn.title = `Clique aqui para enviar os arquivos do lote "${batchCode || targetPath}" ao NotebookLM`;
+        pasteBtn.title = `Clique aqui para enviar os arquivos do lote "${batchCode || targetPath}" ${destLabel}`;
       }
       if (addonBtn) {
-        addonBtn.title = `Enviar arquivos da pasta "${targetPath}" ao NotebookLM`;
+        addonBtn.title = `Enviar arquivos da pasta "${targetPath}" ${destLabel}`;
       }
-      setStatus(
-        `Pasta detectada:<br>` +
-        `<strong style="word-break: break-all; color: #58a6ff;">${targetPath}</strong><br>` +
-        `Lote: <strong style="color: #7ee787;">${escapeHtml(batchCode || targetPath)}</strong><br>` +
-        `Clique em <strong>"Enviar Arquivos"</strong> para adicionar.`
-      );
+      if (!state.armed && (isNotebookLM() || !isGemini())) {
+        setStatus(
+          `Pasta detectada:<br>` +
+          `<strong style="word-break: break-all; color: #58a6ff;">${escapeHtml(targetPath)}</strong><br>` +
+          `Lote: <strong style="color: #7ee787;">${escapeHtml(batchCode || targetPath)}</strong><br>` +
+          `Clique em <strong>"Enviar Arquivos"</strong> para adicionar.`
+        );
+      }
     } else {
       pasteBtn?.classList.remove('cca-btn-highlighted');
       addonBtn?.classList.remove('cca-btn-highlighted');
       if (pasteBtn) {
-        pasteBtn.innerHTML = '📁 Colar da Área de Transf. & Enviar Arquivos';
-        pasteBtn.title = 'Lê o caminho copiado na área de transferência e envia como ARQUIVOS no NotebookLM';
+        pasteBtn.innerHTML = isGemini()
+          ? '📁 Colar da Área de Transf. & Anexar'
+          : '📁 Colar da Área de Transf. & Enviar Arquivos';
+        pasteBtn.title = isGemini()
+          ? 'Lê o caminho ou link copiado na área de transferência e anexa os arquivos diretamente no Gemini'
+          : 'Lê o caminho copiado na área de transferência e envia como ARQUIVOS no NotebookLM';
       }
-      if (!isPathValid) {
+      if (!isPathValid && isNotebookLM() && !state.armed) {
         setStatus('Nenhuma pasta identificada.');
       }
     }
@@ -3934,35 +4103,46 @@
   }
 
   async function autoCaptureClipboardPath() {
-    if (!isNotebookLM()) return;
+    if (!isNotebookLM() && !isGemini()) return;
     try {
       const clipText = (await navigator.clipboard.readText()) || '';
-      const clean = clipText.trim().replace(/^["']|["']$/g, '');
+      const resolved = resolveClipboardTarget(clipText);
 
-      // Se o que está na área de transferência NÃO for uma pasta válida do Windows ou Linux:
-      if (!isValidFolderPath(clean)) {
-        // Se o valor salvo anteriormente no state também não for uma pasta válida, limpa imediatamente
-        if (state.nlmSourcesPath && !isValidFolderPath(state.nlmSourcesPath)) {
+      // Se o que está na área de transferência NÃO for uma pasta/link/lote válido:
+      if (!resolved) {
+        // Se o valor salvo anteriormente no state também não for válido, limpa imediatamente
+        if (state.nlmSourcesPath && !isValidSourceTarget(state.nlmSourcesPath)) {
           state.nlmSourcesPath = '';
           const inputEl = rootEl?.querySelector('#cca-sources-path');
           if (inputEl) inputEl.value = '';
           persistUiFields();
         }
 
-        if (isValidFolderPath(state.nlmSourcesPath)) {
+        if (isValidSourceTarget(state.nlmSourcesPath)) {
           if (!userDismissedModal) highlightSendButton(true, state.nlmSourcesPath);
           const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
-          if (state.autoUploadFiles && isNotebookLMNotebookPage() && !userCancelledModalUpload && !userDismissedModal && !isBridgeArmed && getNotebookLMOpenDialog()) {
+          if (
+            isNotebookLM() &&
+            state.autoUploadFiles &&
+            isNotebookLMNotebookPage() &&
+            !userCancelledModalUpload &&
+            !userDismissedModal &&
+            !isBridgeArmed &&
+            getNotebookLMOpenDialog()
+          ) {
             void autoArmAndHighlightModalUpload(state.nlmSourcesPath, true);
           }
         } else {
           highlightSendButton(false);
-          setStatus('Nenhuma pasta identificada.');
+          if (isNotebookLM() && !state.armed) {
+            setStatus('Nenhuma pasta identificada.');
+          }
         }
         return;
       }
 
-      // Aqui, clean É um caminho de pasta válido do Windows ou Linux!
+      const clean = resolved.targetPath;
+      // Aqui, clean É um caminho/lote válido!
       const inputEl = rootEl?.querySelector('#cca-sources-path');
       if (inputEl && inputEl.value !== clean) {
         inputEl.value = clean;
@@ -3978,7 +4158,7 @@
       if (!userDismissedModal || isNewPath) {
         highlightSendButton(true, clean);
       }
-      dlog('autoCaptureClipboardPath: pasta válida capturada da área de transferência:', clean);
+      dlog('autoCaptureClipboardPath: alvo válido capturado da área de transferência:', clean, 'lote:', resolved.batchCode);
 
       if (isNewPath) {
         checkAndUpdateInputForPath(clean, true);
@@ -3986,15 +4166,30 @@
 
       // Só prepara/destaca o botão no modal do NotebookLM se envio automático estiver ativo e o modal de fontes já estiver aberto!
       const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
-      if (state.autoUploadFiles && isNotebookLMNotebookPage() && !userCancelledModalUpload && (!isBridgeArmed || isNewPath) && !userDismissedModal && getNotebookLMOpenDialog()) {
+      if (
+        isNotebookLM() &&
+        state.autoUploadFiles &&
+        isNotebookLMNotebookPage() &&
+        !userCancelledModalUpload &&
+        (!isBridgeArmed || isNewPath) &&
+        !userDismissedModal &&
+        getNotebookLMOpenDialog()
+      ) {
         void autoArmAndHighlightModalUpload(clean, true);
       }
     } catch (e) {
       dlog('autoCaptureClipboardPath: aguardando foco da página:', e);
-      if (isValidFolderPath(state.nlmSourcesPath) && isNotebookLM() && !userDismissedModal) {
+      if (isValidSourceTarget(state.nlmSourcesPath) && (isNotebookLM() || isGemini()) && !userDismissedModal) {
         highlightSendButton(true, state.nlmSourcesPath);
         const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
-        if (state.autoUploadFiles && isNotebookLMNotebookPage() && !userCancelledModalUpload && !isBridgeArmed && getNotebookLMOpenDialog()) {
+        if (
+          isNotebookLM() &&
+          state.autoUploadFiles &&
+          isNotebookLMNotebookPage() &&
+          !userCancelledModalUpload &&
+          !isBridgeArmed &&
+          getNotebookLMOpenDialog()
+        ) {
           void autoArmAndHighlightModalUpload(state.nlmSourcesPath, true);
         }
       } else {
@@ -4011,20 +4206,21 @@
       console.warn('[CCA] Leitura do clipboard via API falhou:', e);
     }
 
-    clipText = clipText.trim().replace(/^["']|["']$/g, '');
+    const clipResolved = resolveClipboardTarget(clipText);
     const inputEl = rootEl?.querySelector('#cca-sources-path');
     const savedPath = (inputEl?.value.trim() || state.nlmSourcesPath || '').trim();
+    const savedResolved = resolveClipboardTarget(savedPath);
 
     let path = '';
-    if (isValidFolderPath(clipText)) {
-      path = clipText;
-    } else if (isValidFolderPath(savedPath)) {
-      path = savedPath;
+    if (clipResolved) {
+      path = clipResolved.targetPath;
+    } else if (savedResolved) {
+      path = savedResolved.targetPath;
     }
 
     if (!path) {
       highlightSendButton(false);
-      setStatus('Nenhuma pasta identificada. Copie o caminho de uma pasta do Windows ou Linux.');
+      setStatus('Nenhuma pasta ou link de lote identificado. Copie o caminho ou link na área de transferência.');
       return;
     }
 
@@ -4040,20 +4236,20 @@
 
   async function addSourcesFromPathInput(mode = 'file') {
     const inputEl = rootEl?.querySelector('#cca-sources-path');
-    let path = (inputEl?.value.trim() || state.nlmSourcesPath || '').trim();
-    if (!isValidFolderPath(path)) {
+    const rawSaved = (inputEl?.value.trim() || state.nlmSourcesPath || '').trim();
+    let resolved = resolveClipboardTarget(rawSaved);
+    if (!resolved) {
       try {
-        const clip = ((await navigator.clipboard.readText()) || '').trim().replace(/^["']|["']$/g, '');
-        if (isValidFolderPath(clip)) {
-          path = clip;
-        }
+        const clip = (await navigator.clipboard.readText()) || '';
+        resolved = resolveClipboardTarget(clip);
       } catch (_) {}
     }
-    if (!isValidFolderPath(path)) {
+    if (!resolved) {
       highlightSendButton(false);
-      setStatus('Nenhuma pasta identificada. Digite ou copie o caminho de uma pasta do Windows ou Linux.');
+      setStatus('Nenhuma pasta ou link de lote identificado. Digite ou copie o caminho/link.');
       return;
     }
+    const path = resolved.targetPath;
     if (inputEl) inputEl.value = path;
     state.nlmSourcesPath = path;
     persistUiFields();
@@ -4061,17 +4257,358 @@
     await executeAddSources(path, mode);
   }
 
+  function base64ToArrayBufferContent(base64) {
+    const bin = atob(base64);
+    const len = bin.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes.buffer;
+  }
+
+  function buildWebFilesFromFolderPayload(filesData) {
+    return (filesData || []).map((f) => {
+      let content;
+      if (typeof f.text === 'string' && f.text.length > 0) {
+        content = f.text;
+      } else if (f.base64) {
+        content = base64ToArrayBufferContent(f.base64);
+      } else if (f.buffer instanceof ArrayBuffer && f.buffer.byteLength > 0) {
+        content = f.buffer;
+      } else if (Array.isArray(f.buffer) && f.buffer.length > 0) {
+        content = new Uint8Array(f.buffer).buffer;
+      } else if (typeof f.text === 'string') {
+        content = f.text;
+      } else {
+        content = '';
+      }
+      const mime = f.type || (f.name.endsWith('.md') ? 'text/markdown' : 'text/plain');
+      return new File([content], f.name, {
+        type: mime,
+        lastModified: f.lastModified || Date.now()
+      });
+    });
+  }
+
+  function findGeminiFileInput() {
+    const selectors = [
+      'images-files-uploader input[type="file"].hidden-file-input',
+      'uploader input[type="file"].hidden-file-input[accept*=".txt"]',
+      'images-files-uploader input[type="file"][name="Filedata"]',
+      '.input-area-container input[type="file"]',
+      'input[type="file"].hidden-file-input'
+    ];
+    for (const sel of selectors) {
+      const inp = document.querySelector(sel);
+      if (inp && !inp.closest('#cca-root')) return inp;
+    }
+    return null;
+  }
+
+  async function attachFilesToGemini(filesData) {
+    const webFiles = buildWebFilesFromFolderPayload(filesData);
+    if (!webFiles.length) {
+      throw new Error('Nenhum arquivo válido para anexar no Gemini.');
+    }
+
+    const dt = new DataTransfer();
+    for (const wf of webFiles) dt.items.add(wf);
+
+    const fileInput = findGeminiFileInput();
+    if (fileInput) {
+      const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files')?.set;
+      if (nativeSetter) {
+        try {
+          nativeSetter.call(fileInput, dt.files);
+        } catch (_) {
+          fileInput.files = dt.files;
+        }
+      } else {
+        fileInput.files = dt.files;
+      }
+      fileInput.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      return {
+        success: true,
+        count: webFiles.length,
+        method: 'file_input',
+        fileNames: webFiles.map((f) => f.name)
+      };
+    }
+
+    const dropzone = document.querySelector('.xap-uploader-dropzone, xap-uploader-dropzone, .chat-container');
+    if (dropzone) {
+      const rect = dropzone.getBoundingClientRect();
+      const dragOpts = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        dataTransfer: dt,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2
+      };
+      dropzone.dispatchEvent(new DragEvent('dragenter', dragOpts));
+      dropzone.dispatchEvent(new DragEvent('dragover', dragOpts));
+      dropzone.dispatchEvent(new DragEvent('drop', dragOpts));
+      return {
+        success: true,
+        count: webFiles.length,
+        method: 'drag_and_drop',
+        fileNames: webFiles.map((f) => f.name)
+      };
+    }
+
+    throw new Error('Campo de upload de arquivos do Gemini não encontrado.');
+  }
+
+  let geminiAttachFeedbackTimer = null;
+  let geminiAttachBusy = false;
+
+  function setGeminiAttachButtonVisual(mode, labelText, tooltipText = '') {
+    const btn = document.getElementById('cca-gemini-attach-btn');
+    if (!btn) return;
+    btn.classList.remove(
+      'cca-gemini-attach-has-batch',
+      'cca-gemini-attach-loading',
+      'cca-gemini-attach-success',
+      'cca-gemini-attach-error'
+    );
+    if (mode === 'batch') btn.classList.add('cca-gemini-attach-has-batch');
+    else if (mode === 'loading') btn.classList.add('cca-gemini-attach-loading');
+    else if (mode === 'success') btn.classList.add('cca-gemini-attach-success');
+    else if (mode === 'error') btn.classList.add('cca-gemini-attach-error');
+
+    const labelEl = btn.querySelector('.cca-gemini-attach-label');
+    if (labelEl) labelEl.textContent = labelText;
+    if (tooltipText) btn.title = tooltipText;
+  }
+
+  function updateGeminiAttachButtonState(batchCode = '', targetPath = '') {
+    const btn = document.getElementById('cca-gemini-attach-btn');
+    if (!btn || geminiAttachBusy) return;
+    if (btn.dataset.feedbackLock === '1') return;
+
+    const code = (batchCode || extractBatchCode(state.nlmSourcesPath) || '').trim();
+    const path = (targetPath || state.nlmSourcesPath || '').trim();
+    if (code && isValidSourceTarget(path)) {
+      setGeminiAttachButtonVisual(
+        'batch',
+        code,
+        `Anexar arquivos do lote "${code}" (${path}) sem abrir janela`
+      );
+    } else {
+      setGeminiAttachButtonVisual(
+        'idle',
+        'Anexar lote',
+        'Ler caminho ou link da área de transferência e anexar arquivos sem abrir janela'
+      );
+    }
+  }
+
+  function flashGeminiAttachFeedback(mode, labelText, tooltipText = '', durationMs = 2600) {
+    const btn = document.getElementById('cca-gemini-attach-btn');
+    if (!btn) return;
+    clearTimeout(geminiAttachFeedbackTimer);
+    btn.dataset.feedbackLock = '1';
+    setGeminiAttachButtonVisual(mode, labelText, tooltipText);
+    geminiAttachFeedbackTimer = setTimeout(() => {
+      if (btn) btn.dataset.feedbackLock = '0';
+      updateGeminiAttachButtonState();
+    }, durationMs);
+  }
+
+  async function handleGeminiAttachFromClipboard() {
+    if (geminiAttachBusy) return;
+    geminiAttachBusy = true;
+    clearTimeout(geminiAttachFeedbackTimer);
+    const btn = document.getElementById('cca-gemini-attach-btn');
+    if (btn) btn.dataset.feedbackLock = '0';
+    setGeminiAttachButtonVisual('loading', 'Lendo…', 'Lendo área de transferência e buscando arquivos do lote…');
+
+    try {
+      let clipText = '';
+      try {
+        clipText = (await navigator.clipboard.readText()) || '';
+      } catch (e) {
+        console.warn('[CCA] Leitura do clipboard ao clicar falhou:', e);
+      }
+
+      const clipResolved = resolveClipboardTarget(clipText);
+      const savedResolved = resolveClipboardTarget(state.nlmSourcesPath);
+      const resolved = clipResolved || savedResolved;
+
+      if (!resolved) {
+        geminiAttachBusy = false;
+        flashGeminiAttachFeedback(
+          'error',
+          'Sem lote',
+          'Nenhum caminho ou link de lote encontrado na área de transferência.',
+          3000
+        );
+        setStatus('Nenhum caminho ou link de lote identificado na área de transferência.');
+        return;
+      }
+
+      const targetPath = resolved.targetPath;
+      const batchCode = resolved.batchCode || extractBatchCode(targetPath);
+      state.nlmSourcesPath = targetPath;
+      const inputEl = rootEl?.querySelector('#cca-sources-path');
+      if (inputEl) inputEl.value = targetPath;
+      persistUiFields();
+      highlightSendButton(true, targetPath);
+
+      setGeminiAttachButtonVisual('loading', batchCode || 'Anexando…', `Lendo arquivos de "${batchCode || targetPath}"…`);
+      setStatus(`Lendo arquivos do lote <strong>${escapeHtml(batchCode || targetPath)}</strong>…`);
+
+      chrome.runtime.sendMessage({ type: 'cca-read-folder-files', path: targetPath }, async (res) => {
+        try {
+          if (!res?.ok) {
+            const errMsg = res?.message || res?.error || 'Erro ao ler pasta';
+            setStatus(`Falha ao anexar lote: ${escapeHtml(errMsg)}`);
+            if (res?.error === 'no_handle' || /permiss|conectar pasta/i.test(errMsg)) {
+              openRootFolderPicker();
+              flashGeminiAttachFeedback('error', 'Conectar pasta', errMsg, 3500);
+            } else {
+              flashGeminiAttachFeedback('error', 'Não encontrado', errMsg, 3500);
+            }
+            return;
+          }
+
+          const files = res.files;
+          if (!files || !files.length) {
+            setStatus(`Nenhum arquivo encontrado em "${escapeHtml(res.folderName || batchCode)}".`);
+            flashGeminiAttachFeedback('error', 'Pasta vazia', 'Nenhum arquivo encontrado na pasta.', 3000);
+            return;
+          }
+
+          const resolvedCode = extractBatchCode(res.folderName || batchCode) || res.folderName || batchCode;
+          const result = await attachFilesToGemini(files);
+
+          checkAndUpdateInputWithFiles(files, targetPath, true);
+          for (const f of files) {
+            processTextForClassInfo(f.name);
+          }
+
+          const namesPreview = (result.fileNames || []).slice(0, 3).join(', ') + ((result.fileNames?.length || 0) > 3 ? '…' : '');
+          setStatus(
+            `✓ <strong>${result.count}</strong> arquivo(s) do lote <strong>${escapeHtml(resolvedCode)}</strong> anexado(s) no Gemini!<br>` +
+            `<small>[${escapeHtml(namesPreview)}]</small>`
+          );
+          flashGeminiAttachFeedback(
+            'success',
+            `✓ ${result.count} (${resolvedCode})`,
+            `${result.count} arquivo(s) anexado(s): ${result.fileNames.join(', ')}`,
+            2800
+          );
+        } catch (err) {
+          console.error('[CCA] Erro ao anexar arquivos no Gemini:', err);
+          setStatus(`Falha ao anexar arquivos no Gemini: ${escapeHtml(err?.message || String(err))}`);
+          flashGeminiAttachFeedback('error', 'Erro ao anexar', err?.message || String(err), 3500);
+        } finally {
+          geminiAttachBusy = false;
+        }
+      });
+    } catch (outerErr) {
+      geminiAttachBusy = false;
+      console.error('[CCA] handleGeminiAttachFromClipboard erro:', outerErr);
+      flashGeminiAttachFeedback('error', 'Erro', outerErr?.message || String(outerErr), 3000);
+    }
+  }
+
+  function ensureGeminiAttachButton() {
+    if (!isGeminiApp()) return;
+    const plusBtn = document.querySelector('button[aria-label="Envio e ferramentas"], simplified-input-menu button[aria-haspopup="menu"]');
+    const inputAreaContainer = plusBtn?.closest('.input-area-container') || document.querySelector('.input-area-container');
+    if (!inputAreaContainer || !plusBtn) return;
+
+    let wrap = inputAreaContainer.querySelector('#cca-gemini-attach-wrap');
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.id = 'cca-gemini-attach-wrap';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'cca-gemini-attach-btn';
+      btn.setAttribute('aria-label', 'Anexar arquivos do lote da área de transferência');
+
+      const iconSpan = document.createElement('span');
+      iconSpan.className = 'cca-gemini-attach-icon';
+      iconSpan.setAttribute('aria-hidden', 'true');
+      iconSpan.textContent = '📎';
+
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'cca-gemini-attach-label';
+      labelSpan.textContent = 'Anexar lote';
+
+      btn.appendChild(iconSpan);
+      btn.appendChild(labelSpan);
+
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleGeminiAttachFromClipboard();
+      });
+
+      wrap.appendChild(btn);
+      inputAreaContainer.insertBefore(wrap, inputAreaContainer.firstChild);
+      updateGeminiAttachButtonState();
+    }
+
+    // Posiciona acima do + se a janela estiver estreita e não houver espaço à esquerda
+    try {
+      const rect = inputAreaContainer.getBoundingClientRect();
+      const parentRect = inputAreaContainer.parentElement?.getBoundingClientRect();
+      const leftSpace = parentRect ? (rect.left - parentRect.left) : rect.left;
+      wrap.classList.toggle('cca-gemini-attach-compact-top', leftSpace < 155);
+    } catch (_) {}
+  }
+
   async function executeAddSources(targetPath, mode = 'file') {
-    if (!targetPath || !isValidFolderPath(targetPath)) {
+    const resolved = resolveClipboardTarget(targetPath);
+    const cleanTarget = resolved ? resolved.targetPath : '';
+    if (!cleanTarget) {
       highlightSendButton(false);
-      setStatus('Nenhuma pasta identificada.');
+      setStatus('Nenhuma pasta ou link de lote identificado.');
       return;
     }
     userDismissedModal = false;
     lastUploadedPath = '';
-    highlightSendButton(true, targetPath);
+    highlightSendButton(true, cleanTarget);
+    if (isGemini()) {
+      setStatus(`Lendo arquivos da pasta no disco…`);
+      chrome.runtime.sendMessage({ type: 'cca-read-folder-files', path: cleanTarget }, async (res) => {
+        if (!res?.ok) {
+          const errMsg = res?.message || res?.error || 'Erro ao ler pasta';
+          setStatus(`Falha: ${escapeHtml(errMsg)}`);
+          if (res?.error === 'no_handle' || /permiss|conectar pasta/i.test(errMsg)) {
+            openRootFolderPicker();
+          }
+          return;
+        }
+        const files = res.files;
+        if (!files || !files.length) {
+          setStatus(`Nenhum arquivo encontrado em "${escapeHtml(res.folderName || cleanTarget)}".`);
+          return;
+        }
+        try {
+          const resolvedBatchCode = extractBatchCode(res.folderName || cleanTarget) || res.folderName || extractBatchCode(cleanTarget);
+          const result = await attachFilesToGemini(files);
+          checkAndUpdateInputWithFiles(files, cleanTarget, true);
+          for (const f of files) {
+            processTextForClassInfo(f.name);
+          }
+          const namesPreview = (result.fileNames || []).slice(0, 3).join(', ') + ((result.fileNames?.length || 0) > 3 ? '…' : '');
+          setStatus(`✓ <strong>${result.count}</strong> arquivo(s) do lote <strong>${escapeHtml(resolvedBatchCode)}</strong> anexado(s) no Gemini [${escapeHtml(namesPreview)}]!`);
+          flashGeminiAttachFeedback('success', `✓ ${result.count} (${resolvedBatchCode})`, `${result.count} arquivo(s) anexado(s)`, 2800);
+        } catch (err) {
+          setStatus(`Falha ao anexar no Gemini: ${escapeHtml(err?.message || String(err))}`);
+        }
+      });
+      return;
+    }
     if (!isNotebookLM()) {
-      setStatus('Esta opção só funciona no NotebookLM.');
+      setStatus('Esta opção funciona no NotebookLM ou no Gemini.');
       return;
     }
     if (!isNotebookLMNotebookPage()) {
@@ -4080,10 +4617,10 @@
     }
 
     const actionDesc = mode === 'text' ? 'como texto copiado' : 'como arquivos';
-    console.log(`[CCA] Adicionar fontes (${actionDesc}) — caminho solicitado:`, targetPath);
+    console.log(`[CCA] Adicionar fontes (${actionDesc}) — caminho solicitado:`, cleanTarget);
     setStatus(`Lendo arquivos da pasta no disco…`);
 
-    chrome.runtime.sendMessage({ type: 'cca-read-folder-files', path: targetPath }, async (res) => {
+    chrome.runtime.sendMessage({ type: 'cca-read-folder-files', path: cleanTarget }, async (res) => {
       console.log('[CCA] Resposta recebida do background:', res);
       if (!res?.ok) {
         const errMsg = res?.message || res?.error || 'Erro ao ler pasta';
@@ -4101,13 +4638,13 @@
         return;
       }
 
-      checkAndUpdateInputWithFiles(files, targetPath, true);
+      checkAndUpdateInputWithFiles(files, cleanTarget, true);
 
-      const resolvedBatchCode = res.folderName || extractBatchCode(targetPath);
+      const resolvedBatchCode = res.folderName || extractBatchCode(cleanTarget);
       callMainWorldBridge('update_batch_info', {
         batchCode: resolvedBatchCode,
         folderName: res.folderName || resolvedBatchCode,
-        path: targetPath,
+        path: cleanTarget,
         count: files.length,
         autoUpload: state.autoUploadFiles
       });
@@ -4118,7 +4655,7 @@
         const result = await uploadFilesToNotebookLM(files, mode, {
           batchCode: resolvedBatchCode,
           folderName: res.folderName || resolvedBatchCode,
-          path: targetPath
+          path: cleanTarget
         });
         if (result.waitingManualClick) {
           setStatus(
@@ -5573,8 +6110,17 @@
       nlmSection.dataset.open = state.nlmSectionOpen ? '1' : '0';
     }
     if (nlmSourcesSection) {
-      nlmSourcesSection.style.display = isNotebookLM() ? '' : 'none';
+      const showSources = isNotebookLM() || isGemini();
+      nlmSourcesSection.style.display = showSources ? '' : 'none';
       nlmSourcesSection.dataset.open = state.nlmSourcesSectionOpen ? '1' : '0';
+      const sourcesToggleLabel = nlmSourcesSection.querySelector('#cca-nlm-sources-toggle span:last-child');
+      if (sourcesToggleLabel && isGemini()) {
+        sourcesToggleLabel.textContent = 'Gemini — anexar arquivos de lote';
+      }
+      const pasteTextBtn = nlmSourcesSection.querySelector('#cca-paste-text-sources');
+      if (pasteTextBtn) {
+        pasteTextBtn.style.display = isNotebookLM() ? '' : 'none';
+      }
     }
     updateConnectedFolderStatus();
     const configSection = rootEl.querySelector('#cca-config-section');
@@ -5943,24 +6489,31 @@
 
     if (sourcesPathEl) {
       sourcesPathEl.addEventListener('input', () => {
-        const val = sourcesPathEl.value.trim();
-        state.nlmSourcesPath = val;
-        if (isValidFolderPath(val)) {
-          highlightSendButton(true, val);
-          checkAndUpdateInputForPath(val, true);
+        const rawVal = sourcesPathEl.value.trim();
+        const resolved = resolveClipboardTarget(rawVal);
+        state.nlmSourcesPath = resolved ? resolved.targetPath : rawVal;
+        if (resolved) {
+          highlightSendButton(true, resolved.targetPath);
+          checkAndUpdateInputForPath(resolved.targetPath, true);
         } else {
           highlightSendButton(false);
-          if (val) {
-            setStatus('Nenhuma pasta válida do Windows ou Linux identificada.');
-          } else {
+          if (rawVal && !state.armed) {
+            setStatus('Nenhuma pasta ou link de lote válido identificado.');
+          } else if (!state.armed) {
             setStatus('Nenhuma pasta identificada.');
           }
         }
       });
       sourcesPathEl.addEventListener('change', () => {
-        const val = sourcesPathEl.value.trim();
-        if (isValidFolderPath(val)) {
-          checkAndUpdateInputForPath(val, true);
+        const rawVal = sourcesPathEl.value.trim();
+        const resolved = resolveClipboardTarget(rawVal);
+        if (resolved) {
+          if (sourcesPathEl.value !== resolved.targetPath) {
+            sourcesPathEl.value = resolved.targetPath;
+            state.nlmSourcesPath = resolved.targetPath;
+            persistUiFields();
+          }
+          checkAndUpdateInputForPath(resolved.targetPath, true);
         }
       });
     }
@@ -5972,12 +6525,15 @@
       setPanelOpen(true);
     }
 
-    if (isNotebookLM()) {
-      if (isValidFolderPath(state.nlmSourcesPath)) {
+    if (isNotebookLM() || isGemini()) {
+      if (isValidSourceTarget(state.nlmSourcesPath)) {
         highlightSendButton(true, state.nlmSourcesPath);
         checkAndUpdateInputForPath(state.nlmSourcesPath, true);
       } else {
         highlightSendButton(false);
+      }
+      if (isGeminiApp()) {
+        ensureGeminiAttachButton();
       }
       void autoCaptureClipboardPath();
     }
@@ -6079,10 +6635,8 @@
             typeof s.nlmSectionOpen === 'boolean' ? s.nlmSectionOpen : DEFAULTS.nlmSectionOpen;
           state.nlmSourcesSectionOpen =
             typeof s.nlmSourcesSectionOpen === 'boolean' ? s.nlmSourcesSectionOpen : DEFAULTS.nlmSourcesSectionOpen;
-          state.nlmSourcesPath =
-            typeof s.nlmSourcesPath === 'string' && isValidFolderPath(s.nlmSourcesPath)
-              ? s.nlmSourcesPath
-              : '';
+          const resolvedSavedPath = typeof s.nlmSourcesPath === 'string' ? resolveClipboardTarget(s.nlmSourcesPath) : null;
+          state.nlmSourcesPath = resolvedSavedPath ? resolvedSavedPath.targetPath : '';
           state.configSectionOpen =
             typeof s.configSectionOpen === 'boolean'
               ? s.configSectionOpen
@@ -6250,27 +6804,30 @@
     } catch {}
   }, true);
 
-  // Auto-captura o caminho da área de transferência ao focar a aba ou alternar janelas
+  // Auto-captura o caminho/link da área de transferência ao focar a aba ou alternar janelas
   window.addEventListener('focus', () => {
-    if (isNotebookLM()) {
+    if (isNotebookLM() || isGemini()) {
       void autoCaptureClipboardPath();
     }
   });
 
   window.addEventListener('pointerdown', () => {
-    if (isNotebookLM() && !isValidFolderPath(state.nlmSourcesPath)) {
+    if ((isNotebookLM() || isGemini()) && !isValidSourceTarget(state.nlmSourcesPath)) {
       void autoCaptureClipboardPath();
     }
   }, { once: true });
 
-  // Observador de mudança de rota SPA no NotebookLM
+  // Observador de mudança de rota SPA no NotebookLM / Gemini
   lastObservedUrl = window.location.href;
   function checkUrlChange() {
     if (window.location.href !== lastObservedUrl) {
       lastObservedUrl = window.location.href;
       dlog('checkUrlChange: URL alterada para:', lastObservedUrl);
-      if (isNotebookLM()) {
+      if (isNotebookLM() || isGemini()) {
         void autoCaptureClipboardPath();
+      }
+      if (isGeminiApp()) {
+        ensureGeminiAttachButton();
       }
     }
   }
@@ -6294,8 +6851,11 @@
   // Ao voltar o foco/visibilidade, dispara um tick imediato e tenta auto-captura
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
-    if (isNotebookLM()) {
+    if (isNotebookLM() || isGemini()) {
       void autoCaptureClipboardPath();
+    }
+    if (isGeminiApp()) {
+      ensureGeminiAttachButton();
     }
     if (!state.armed && !state.deletingNotebooks) return;
     dlog('visibility: aba visível de novo — tick imediato');
@@ -6307,8 +6867,11 @@
     buildUi();
     scanForClassInfo();
     setInterval(runHeartbeat, POLL_MS);
-    if (isNotebookLM()) {
+    if (isNotebookLM() || isGemini()) {
       void autoCaptureClipboardPath();
+    }
+    if (isGeminiApp()) {
+      ensureGeminiAttachButton();
     }
     console.log(`[CCA] Chat Continue Auto v${extVersion} carregado e ativo.`);
   });

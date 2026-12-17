@@ -885,7 +885,7 @@ async function _getDirCaseInsensitive(parentHandle, targetName) {
   return null;
 }
 
-async function _searchDirRecursive(parentHandle, targetName, maxDepth = 4) {
+async function _searchDirRecursive(parentHandle, targetName, maxDepth = 6) {
   if (!parentHandle || maxDepth < 0) return null;
   const targetLower = targetName.toLowerCase();
   if (parentHandle.name.toLowerCase() === targetLower) return parentHandle;
@@ -894,10 +894,11 @@ async function _searchDirRecursive(parentHandle, targetName, maxDepth = 4) {
   const direct = await _getDirCaseInsensitive(parentHandle, targetName);
   if (direct) return direct;
 
-  // 2. Busca recursiva
+  // 2. Busca recursiva (ignora pastas pesadas de repositório/dependências)
   try {
     for await (const [name, handle] of parentHandle.entries()) {
       if (handle.kind === 'directory') {
+        if (name === '.git' || name === 'node_modules') continue;
         const found = await _searchDirRecursive(handle, targetName, maxDepth - 1);
         if (found) return found;
       }
@@ -913,8 +914,15 @@ async function _searchDirRecursive(parentHandle, targetName, maxDepth = 4) {
 async function _ccaNavigateToFolder(rootHandle, targetPath) {
   if (!rootHandle) throw new Error('Nenhuma pasta raiz conectada. Conecte a pasta raiz primeiro.');
 
-  let clean = (targetPath || '').trim().replace(/\\/g, '/');
-  clean = clean.replace(/^["']|["']$/g, '').replace(/\/+$/, '');
+  let clean = (targetPath || '').trim().replace(/^["']|["']$/g, '');
+  if (/^file:\/\//i.test(clean)) {
+    try {
+      const u = new URL(clean);
+      clean = decodeURIComponent(u.pathname || '');
+      if (/^\/[a-zA-Z]:[\\/]/.test(clean)) clean = clean.slice(1);
+    } catch (_) {}
+  }
+  clean = clean.replace(/\\/g, '/').replace(/\/+$/, '');
 
   // Se o caminho aponta para um arquivo (ex.: .md, .txt), remove o nome do arquivo
   if (/\.[a-zA-Z0-9]{1,5}$/.test(clean)) {
@@ -986,7 +994,7 @@ async function _ccaNavigateToFolder(rootHandle, targetPath) {
 
   // Fallback: Busca recursiva pelo nome da pasta alvo
   const targetFolderName = parts[parts.length - 1];
-  const found = await _searchDirRecursive(rootHandle, targetFolderName, 4);
+  const found = await _searchDirRecursive(rootHandle, targetFolderName, 6);
   if (found) {
     return found;
   }
