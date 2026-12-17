@@ -428,17 +428,6 @@
     }
 
     clearTimeout(__armedTimer);
-    __armedTimer = setTimeout(() => {
-      __armedFiles = null;
-      updateArmedDataset(false);
-      console.log('[CCA-Bridge] Interceptador de arquivos desarmado por timeout.');
-      const dialog = getOpenDialog();
-      if (dialog) {
-        ensureModalButtonHighlighted();
-        renderOrUpdateBatchInfo(dialog);
-      }
-    }, 60000);
-
     installNativeHooks();
 
     // Se o usuário clicou em "Enviar arquivos" antes dos arquivos terminarem de ler do disco, injeta imediatamente
@@ -1233,11 +1222,18 @@
 
     let modal = dialogHint || getOpenDialog();
     if (!modal) {
-      modal = await ensureOpenSourcesDialog();
-      if (modal) {
-        for (let i = 0; i < 10; i++) {
-          if (modal.querySelector('button[xapscottyuploadertrigger], [xapfileselectortrigger]')) break;
-          await sleep(60);
+      const addBtn = findAddSourceButton();
+      if (addBtn) {
+        console.log('[CCA-Bridge] Modal fechado. Abrindo modal de fontes com clique simples...');
+        if (typeof addBtn.click === 'function') addBtn.click();
+        else addBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: window }));
+        for (let i = 0; i < 30; i++) {
+          await sleep(40);
+          modal = getOpenDialog();
+          if (modal && (modal.querySelector('button[xapscottyuploadertrigger], [xapfileselectortrigger]') || findUploadButton(modal))) {
+            await sleep(80);
+            break;
+          }
         }
       }
     }
@@ -1313,17 +1309,6 @@
       console.log('[CCA-Bridge] Enviando', webFiles.length, 'arquivo(s) via dropzone fallback:', dropZone);
       __justInjectedTimestamp = Date.now();
       await simulateFullDragDrop(dropZone, webFiles);
-      __armedFiles = null;
-      updateArmedDataset(false);
-      window.postMessage(
-        {
-          type: 'CCA_NLM_UPLOAD_CONFIRMED',
-          count: webFiles.length,
-          fileNames: webFiles.map((f) => f.name),
-          method: 'drag_and_drop'
-        },
-        '*'
-      );
       return {
         ok: true,
         method: 'drag_and_drop',

@@ -2574,15 +2574,16 @@
         lastObservedUrl = location.href;
         dlog('runHeartbeat: URL alterada para:', lastObservedUrl);
         void autoCaptureClipboardPath();
-      } else if (
-        isNotebookLM() &&
-        isNotebookLMNotebookPage() &&
-        state.nlmSourcesPath &&
-        !userDismissedModal
-      ) {
-        const dialog = getNotebookLMOpenDialog();
+        if (isNotebookLM() && isNotebookLMNotebookPage() && isValidSourceTarget(state.nlmSourcesPath)) {
+          preloadNotebookLMFiles(state.nlmSourcesPath);
+        }
+      } else if (isNotebookLM() && isNotebookLMNotebookPage() && isValidSourceTarget(state.nlmSourcesPath)) {
         const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
-        if (dialog && !isBridgeArmed) {
+        if (!isBridgeArmed) {
+          preloadNotebookLMFiles(state.nlmSourcesPath);
+        }
+        const dialog = getNotebookLMOpenDialog();
+        if (dialog && !userDismissedModal && !isBridgeArmed) {
           void autoArmAndHighlightModalUpload(state.nlmSourcesPath, true);
         }
       }
@@ -6972,6 +6973,9 @@
       }
       if (isGeminiApp() || isNotebookLM()) {
         ensureGeminiAttachButton();
+      }
+      if (isNotebookLM() && isNotebookLMNotebookPage() && isValidSourceTarget(state.nlmSourcesPath)) {
+        preloadNotebookLMFiles(state.nlmSourcesPath);
       }
     }
   }
