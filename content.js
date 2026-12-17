@@ -1446,6 +1446,8 @@
   let isAutoSelectingModel = false;
   let modelCaptureTimer = null;
   let modelSyncInFlight = false;
+  let initialModelSyncCompleted = false;
+  let lastObservedModelSnapshot = '';
   let lastModelAlertInfo = null; // { message, prefs }
 
   function getModelPlatformKey() {
@@ -1625,28 +1627,45 @@
     const selectors = [
       'button[data-testid*="thinking" i]',
       'button[data-testid*="reason" i]',
+      'button[data-testid*="effort" i]',
       'button[aria-label*="thinking" i]',
       'button[aria-label*="reason" i]',
+      'button[aria-label*="effort" i]',
       'button[aria-label*="racioc" i]',
+      'button[aria-label*="esfor" i]',
+      'button[aria-label*="pensar" i]',
       '[role="switch"][aria-label*="thinking" i]',
       '[role="switch"][aria-label*="racioc" i]',
+      '[role="switch"][aria-label*="pensar" i]',
       'mat-select[aria-label*="thinking" i]',
     ];
     const seen = new Set();
     const list = [];
     for (const sel of selectors) {
       for (const el of queryAll(sel)) {
-        if (el.closest('#cca-root') || seen.has(el)) continue;
+        if (el.closest('#cca-root')) continue;
+        if (seen.has(el)) continue;
         seen.add(el);
         list.push(el);
       }
     }
 
     if (list.length === 0 && (platform === 'chatgpt' || platform === 'claude' || platform === 'aistudio')) {
-      for (const el of queryAll('button, [role="button"], [role="switch"]')) {
+      const scope =
+        platform === 'chatgpt'
+          ? queryAll('form button, [data-testid*="composer"] button, button, [role="button"], [role="switch"]')
+          : queryAll('button, [role="button"], [role="switch"]');
+      for (const el of scope) {
         if (el.closest('#cca-root') || seen.has(el)) continue;
         const t = cleanElementLabel(el);
-        if (/^(thinking|extended thinking|raciocínio|standard|extended|light|heavy|low|medium|high|max)$/i.test(t)) {
+        const aria = (el.getAttribute('aria-label') || '').trim();
+        const combined = `${t} ${aria}`;
+        if (
+          /^(thinking|extended thinking|racioc[ií]nio|pensar|standard|extended|light|heavy|low|medium|high|max|padr[aã]o|estendido|leve|pesado|baixo|m[eé]dio|alto|m[aá]ximo)(\s*(·|:|-|\s)\s*(thinking|racioc[ií]nio|effort|esfor[cç]o|padr[aã]o|estendido|leve|pesado|low|medium|high|standard|extended|light|heavy))?$/i.test(
+            t
+          ) ||
+          /\b(effort|esfor[cç]o|thinking\s+effort|n[ií]vel\s+de\s+esfor[cç]o)\b/i.test(combined)
+        ) {
           seen.add(el);
           list.push(el);
         }
@@ -1925,29 +1944,28 @@
     const platform = getModelPlatformKey();
     if (!platform) return;
 
-    document.addEventListener(
-      'click',
-      (e) => {
-        if (!e.isTrusted || isAutoSelectingModel) return;
-        const target = e.target;
-        if (!target || target.closest?.('#cca-root')) return;
+    const handleInteraction = (e) => {
+      if (!e.isTrusted || isAutoSelectingModel) return;
+      const target = e.target;
+      if (!target || target.closest?.('#cca-root')) return;
 
-        const inMenu = !!target.closest?.(
-          '[role="menu"], [role="listbox"], .cdk-overlay-pane, [data-radix-popper-content-wrapper], mat-menu-panel'
-        );
-        const modelBtn = findModelSelectorButton();
-        const clickedModelBtn = modelBtn && (target === modelBtn || modelBtn.contains(target));
-        const reasoningControls = findReasoningControls();
-        const clickedReasoning = reasoningControls.some(
-          (ctrl) => target === ctrl || ctrl.contains(target)
-        );
+      const inMenu = !!target.closest?.(
+        '[role="menu"], [role="listbox"], .cdk-overlay-pane, [data-radix-popper-content-wrapper], mat-menu-panel'
+      );
+      const modelBtn = findModelSelectorButton();
+      const clickedModelBtn = modelBtn && (target === modelBtn || modelBtn.contains(target));
+      const reasoningControls = findReasoningControls();
+      const clickedReasoning = reasoningControls.some(
+        (ctrl) => target === ctrl || ctrl.contains(target)
+      );
 
-        if (inMenu || clickedModelBtn || clickedReasoning) {
-          scheduleCaptureModelPreference();
-        }
-      },
-      true
-    );
+      if (inMenu || clickedModelBtn || clickedReasoning) {
+        scheduleCaptureModelPreference();
+      }
+    };
+
+    document.addEventListener('pointerdown', handleInteraction, true);
+    document.addEventListener('click', handleInteraction, true);
 
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
@@ -1959,14 +1977,60 @@
     }
   }
 
+  function syncModelIfChangedByUser() {
+    if (!initialModelSyncCompleted || isAutoSelectingModel || modelSyncInFlight) return;
+    if (pageLikelyBackgrounded()) return;
+    const platform = getModelPlatformKey();
+    if (!platform) return;
+    const cur = readCurrentModelAndReasoning();
+    if (!cur.modelLabel && !cur.reasoningLabel) return;
+    const sig = `${cur.modelLabel}|||${cur.reasoningLabel}`;
+    if (!lastObservedModelSnapshot) {
+      lastObservedModelSnapshot = sig;
+      return;
+    }
+    if (sig !== lastObservedModelSnapshot) {
+      lastObservedModelSnapshot = sig;
+      saveModelPrefForPlatform(platform, cur);
+      clearModelSelectionAlert();
+    }
+  }
+
+  async function requestModelPrefFromPeers(platform) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: 'cca-sync-model-from-peers', platform }, (res) => {
+          if (chrome.runtime.lastError || !res?.ok || !res.pref) {
+            resolve(null);
+            return;
+          }
+          resolve(res.pref);
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
   async function initModelSyncOnTabOpen() {
     const platform = getModelPlatformKey();
     if (!platform) return;
     setupModelPreferenceListeners();
-    const allPrefs = await getSavedModelPrefs();
-    const pref = allPrefs[platform];
-    if (pref && (pref.modelLabel || pref.reasoningLabel)) {
-      void applySavedModelPreference(pref);
+    try {
+      const allPrefs = await getSavedModelPrefs();
+      let pref = allPrefs[platform];
+      if (!pref || (!pref.modelLabel && !pref.reasoningLabel)) {
+        pref = await requestModelPrefFromPeers(platform);
+      }
+      if (pref && (pref.modelLabel || pref.reasoningLabel)) {
+        await applySavedModelPreference(pref);
+      }
+    } finally {
+      const cur = readCurrentModelAndReasoning();
+      if (cur.modelLabel || cur.reasoningLabel) {
+        lastObservedModelSnapshot = `${cur.modelLabel}|||${cur.reasoningLabel}`;
+      }
+      initialModelSyncCompleted = true;
     }
   }
 
@@ -3228,6 +3292,7 @@
     if (isGeminiApp() || isNotebookLM()) {
       ensureGeminiAttachButton();
     }
+    syncModelIfChangedByUser();
 
     // Resolve primeiro os awaits internos que estariam throttled na aba oculta.
     // A continuação roda como microtask depois deste handler; o tick atual ainda
@@ -7509,6 +7574,20 @@
       sendResponse({ ok: true });
       return true;
     }
+    if (msg?.type === 'cca-read-model-state') {
+      const platform = getModelPlatformKey();
+      if (!platform || (msg.platform && msg.platform !== platform)) {
+        sendResponse?.({ ok: false });
+        return true;
+      }
+      const cur = readCurrentModelAndReasoning();
+      sendResponse?.({
+        ok: !!(cur.modelLabel || cur.reasoningLabel),
+        modelLabel: cur.modelLabel || '',
+        reasoningLabel: cur.reasoningLabel || '',
+      });
+      return true;
+    }
     if (msg?.type === 'cca-tick') {
       // Compatibilidade com versões anteriores do service worker durante reload.
       runHeartbeat(msg.now);
@@ -7687,6 +7766,7 @@
     if (isGeminiApp() || isNotebookLM()) {
       ensureGeminiAttachButton();
     }
+    syncModelIfChangedByUser();
     if (!state.armed && !state.deletingNotebooks) return;
     dlog('visibility: aba visível de novo — tick imediato');
     if (!armedPort) connectArmedKeepalive();
@@ -7704,6 +7784,7 @@
     if (isGeminiApp() || isNotebookLM()) {
       ensureGeminiAttachButton();
     }
+    syncModelIfChangedByUser();
     console.log(`[CCA] Chat Continue Auto v${extVersion} carregado e ativo.`);
   });
 })();

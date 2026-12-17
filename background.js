@@ -835,6 +835,55 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })();
     return true;
   }
+
+  if (msg?.type === 'cca-sync-model-from-peers') {
+    (async () => {
+      try {
+        const platform = msg.platform;
+        const senderTabId = sender?.tab?.id;
+        if (!platform) {
+          sendResponse?.({ ok: false });
+          return;
+        }
+        const tabs = await chrome.tabs.query({});
+        // Prioriza a aba ativa de outra janela ou abas mais recentes
+        const candidates = tabs
+          .filter((t) => t.id != null && t.id !== senderTabId && t.url && /^https?:/i.test(t.url))
+          .sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
+
+        for (const t of candidates) {
+          try {
+            const res = await chrome.tabs.sendMessage(t.id, {
+              type: 'cca-read-model-state',
+              platform,
+            });
+            if (res?.ok && (res.modelLabel || res.reasoningLabel)) {
+              const pref = {
+                modelLabel: res.modelLabel || '',
+                reasoningLabel: res.reasoningLabel || '',
+                updatedAt: Date.now(),
+              };
+              const stored = await chrome.storage.local.get('cca_model_prefs');
+              const all = stored?.cca_model_prefs && typeof stored.cca_model_prefs === 'object'
+                ? stored.cca_model_prefs
+                : {};
+              await chrome.storage.local.set({
+                cca_model_prefs: { ...all, [platform]: pref },
+              });
+              sendResponse?.({ ok: true, pref });
+              return;
+            }
+          } catch {
+            // Aba de outro domínio ou sem script ativo
+          }
+        }
+        sendResponse?.({ ok: false });
+      } catch (e) {
+        sendResponse?.({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
+  }
 });
 
 // === File System Access API Helpers para o Service Worker ===
