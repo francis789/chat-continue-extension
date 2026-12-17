@@ -30,18 +30,19 @@
           }
         }
         .cca-nlm-batch-bar {
-          display: flex !important;
+          display: inline-flex !important;
           flex-direction: column !important;
           align-items: center !important;
           justify-content: center !important;
-          gap: 8px !important;
+          gap: 4px !important;
           margin-top: 12px !important;
           margin-bottom: 6px !important;
-          padding: 8px 16px !important;
-          border-radius: 12px !important;
-          background: rgba(34, 197, 94, 0.08) !important;
-          border: 1.5px solid rgba(34, 197, 94, 0.45) !important;
-          box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08) !important;
+          padding: 10px 18px !important;
+          border-radius: 14px !important;
+          background: rgba(34, 197, 94, 0.12) !important;
+          border: 1.5px solid rgba(34, 197, 94, 0.55) !important;
+          box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12) !important;
+          color: inherit !important;
           width: fit-content !important;
           max-width: 95% !important;
           margin-left: auto !important;
@@ -52,6 +53,21 @@
           animation: cca-batch-bar-fadein 0.25s ease-out !important;
           z-index: 10 !important;
           overflow: visible !important;
+          cursor: pointer !important;
+          transition: transform 0.14s ease, box-shadow 0.2s ease, background 0.2s ease, border-color 0.2s ease !important;
+        }
+        .cca-nlm-batch-bar:hover:not(:disabled) {
+          background: rgba(34, 197, 94, 0.22) !important;
+          border-color: #22c55e !important;
+          box-shadow: 0 6px 18px rgba(34, 197, 94, 0.28) !important;
+          transform: translateY(-1px) !important;
+        }
+        .cca-nlm-batch-bar:active:not(:disabled) {
+          transform: scale(0.98) !important;
+        }
+        .cca-nlm-batch-bar:disabled {
+          opacity: 0.72 !important;
+          cursor: wait !important;
         }
         @keyframes cca-batch-bar-fadein {
           from { opacity: 0; transform: translateY(-4px); }
@@ -255,101 +271,10 @@
   }
 
   function installNativeHooks() {
-    if (!window.__ccaInputClickHooked) {
-      window.__ccaInputClickHooked = true;
-      const origInputClick = HTMLInputElement.prototype.click;
-      HTMLInputElement.prototype.click = function () {
-        if (this.type === 'file' && !__autoUploadCancelledMomentarily && __armedFiles && __armedFiles.length > 0) {
-          console.log('[CCA-Bridge] SUCESSO: input[type="file"].click() interceptado!', this);
-          const filesToInject = __armedFiles;
-          __armedFiles = null;
-          updateArmedDataset(false);
-          __justInjectedTimestamp = Date.now();
-          setFilesOnInput(this, filesToInject);
-          setTimeout(() => {
-            setFilesOnInput(this, filesToInject);
-            window.postMessage(
-              {
-                type: 'CCA_NLM_UPLOAD_CONFIRMED',
-                count: filesToInject.length,
-                fileNames: filesToInject.map((f) => f.name)
-              },
-              '*'
-            );
-          }, 30);
-          return; // Suprime a abertura da janela do SO!
-        }
-        if (this.type === 'file' && !__autoUploadCancelledMomentarily && Date.now() - __justInjectedTimestamp < 2000) {
-          console.log('[CCA-Bridge] Suprimindo abertura de diálogo nativo após injeção automática recente.');
-          return;
-        }
-        return origInputClick.apply(this, arguments);
-      };
-    }
-
-    if (!window.__ccaInputShowPickerHooked && typeof HTMLInputElement.prototype.showPicker === 'function') {
-      window.__ccaInputShowPickerHooked = true;
-      const origShowPicker = HTMLInputElement.prototype.showPicker;
-      HTMLInputElement.prototype.showPicker = function () {
-        if (this.type === 'file' && !__autoUploadCancelledMomentarily && __armedFiles && __armedFiles.length > 0) {
-          console.log('[CCA-Bridge] SUCESSO: input[type="file"].showPicker() interceptado!', this);
-          const filesToInject = __armedFiles;
-          __armedFiles = null;
-          updateArmedDataset(false);
-          __justInjectedTimestamp = Date.now();
-          setFilesOnInput(this, filesToInject);
-          setTimeout(() => {
-            setFilesOnInput(this, filesToInject);
-            window.postMessage(
-              {
-                type: 'CCA_NLM_UPLOAD_CONFIRMED',
-                count: filesToInject.length,
-                fileNames: filesToInject.map((f) => f.name)
-              },
-              '*'
-            );
-          }, 30);
-          return; // Suprime o picker nativo do SO!
-        }
-        if (this.type === 'file' && !__autoUploadCancelledMomentarily && Date.now() - __justInjectedTimestamp < 2000) {
-          console.log('[CCA-Bridge] Suprimindo showPicker nativo após injeção automática recente.');
-          return;
-        }
-        return origShowPicker.apply(this, arguments);
-      };
-    }
-
     if (!window.__ccaPickerHooked && typeof window.showOpenFilePicker === 'function') {
       window.__ccaPickerHooked = true;
       const origPicker = window.showOpenFilePicker;
       window.showOpenFilePicker = async function (opts) {
-        if (!__autoUploadCancelledMomentarily && __armedFiles && __armedFiles.length > 0) {
-          console.log('[CCA-Bridge] SUCESSO: window.showOpenFilePicker() interceptado!', opts);
-          const filesToInject = __armedFiles;
-          __armedFiles = null;
-          updateArmedDataset(false);
-          __justInjectedTimestamp = Date.now();
-          window.postMessage(
-            {
-              type: 'CCA_NLM_UPLOAD_CONFIRMED',
-              count: filesToInject.length,
-              fileNames: filesToInject.map((f) => f.name)
-            },
-            '*'
-          );
-          return filesToInject.map((wf) => ({
-            kind: 'file',
-            name: wf.name,
-            getFile: async () => wf,
-            isSameEntry: async () => false,
-            queryPermission: async () => 'granted',
-            requestPermission: async () => 'granted'
-          }));
-        }
-        if (!__autoUploadCancelledMomentarily && Date.now() - __justInjectedTimestamp < 2000) {
-          console.log('[CCA-Bridge] Suprimindo showOpenFilePicker nativo após injeção automática recente.');
-          return [];
-        }
         const res = await origPicker.apply(this, arguments);
         if (Array.isArray(res) && res.length > 0) {
           const names = res.map((h) => h?.name).filter(Boolean);
@@ -882,13 +807,6 @@
     dropTarget.dispatchEvent(new DragEvent('dragenter', dragOpts));
     dropTarget.dispatchEvent(new DragEvent('dragover', dragOpts));
     dropTarget.dispatchEvent(new DragEvent('drop', dragOpts));
-
-    const innerTextEl = dropTarget.querySelector('div, p, span');
-    if (innerTextEl && innerTextEl !== dropTarget) {
-      innerTextEl.dispatchEvent(new DragEvent('dragenter', dragOpts));
-      innerTextEl.dispatchEvent(new DragEvent('dragover', dragOpts));
-      innerTextEl.dispatchEvent(new DragEvent('drop', dragOpts));
-    }
   }
 
   function isUploadActive(dialog) {
@@ -940,31 +858,34 @@
     if (!buttonsRow) return;
 
     let bar = dialog.querySelector('#cca-nlm-batch-info-container');
+    if (bar && bar.tagName.toLowerCase() !== 'button') {
+      bar.remove();
+      bar = null;
+    }
     if (!bar) {
-      bar = document.createElement('div');
+      bar = document.createElement('button');
+      bar.type = 'button';
       bar.id = 'cca-nlm-batch-info-container';
-      bar.className = 'cca-nlm-batch-bar';
+      bar.className = 'cca-nlm-batch-bar cca-nlm-batch-action-btn';
       buttonsRow.insertAdjacentElement('afterend', bar);
     }
 
     const datasetBatch = (document.documentElement.dataset?.ccaNlmBatchCode || '').trim();
     const rawBatchCode = (__currentBatchInfo.batchCode || __currentBatchInfo.folderName || datasetBatch || '').trim();
     const count = __currentBatchInfo.count || (__armedFiles ? __armedFiles.length : 0);
-    const isCancelled = Boolean(
-      __autoUploadCancelledMomentarily ||
-      __currentBatchInfo.isCancelled ||
-      document.documentElement.dataset?.ccaNlmCancelled === '1'
-    );
 
     updateBarPosition(bar, uploadBtn, buttonsRow);
 
-    const renderKey = `${rawBatchCode}__${count}__${isCancelled}`;
+    const renderKey = `${rawBatchCode}__${count}`;
     if (bar.dataset.renderKey === renderKey && bar.children.length > 0) {
       return;
     }
     bar.dataset.renderKey = renderKey;
 
-    // Limpa conteúdo anterior de forma segura sem violar Trusted Types
+    bar.title = rawBatchCode
+      ? `Clique para anexar os arquivos do lote "${rawBatchCode}" diretamente sem abrir janela`
+      : 'Clique para ler o lote da área de transferência e anexar os arquivos diretamente';
+
     while (bar.firstChild) {
       bar.removeChild(bar.firstChild);
     }
@@ -972,7 +893,6 @@
     const header = document.createElement('div');
     header.className = 'cca-nlm-batch-header';
 
-    // 1. Badge informativa do lote
     const badge = document.createElement('div');
     badge.className = 'cca-nlm-batch-badge';
 
@@ -983,110 +903,42 @@
 
     const label = document.createElement('span');
     label.className = 'cca-nlm-batch-label';
-    label.textContent = isCancelled ? 'Lote:' : 'Lote a enviar:';
+    label.textContent = 'Lote a enviar:';
     badge.appendChild(label);
 
     const code = document.createElement('strong');
     code.className = 'cca-nlm-batch-code';
-    code.textContent = rawBatchCode || 'Nenhum lote detectado';
+    code.textContent = rawBatchCode || 'Anexar da área de transf.';
     badge.appendChild(code);
 
-    if (isCancelled) {
-      const pill = document.createElement('span');
-      pill.className = 'cca-nlm-badge-pill cca-nlm-pill-warn';
-      pill.textContent = 'Envio automático suspenso';
-      badge.appendChild(pill);
-    } else if (rawBatchCode || (__armedFiles && __armedFiles.length > 0)) {
+    if (rawBatchCode) {
       const countEl = document.createElement('span');
       countEl.className = 'cca-nlm-batch-count';
-      countEl.textContent = count > 0 ? `(${count} arquivo${count > 1 ? 's' : ''})` : '(arquivos prontos)';
-      badge.appendChild(countEl);
-    } else {
-      const countEl = document.createElement('span');
-      countEl.className = 'cca-nlm-batch-count';
-      countEl.textContent = '(copie a pasta do lote)';
+      countEl.textContent = count > 0 ? `(${count} arquivo${count > 1 ? 's' : ''})` : '(clique para anexar)';
       badge.appendChild(countEl);
     }
 
     header.appendChild(badge);
-
-    // 2. Botão de cancelamento / reativação com tooltip explicativa
-    const tooltipText = isCancelled
-      ? "Reativa o envio automático dos arquivos deste lote ao clicar em 'Enviar arquivos'."
-      : "Cancela o envio automático deste lote no momento para que você possa clicar em 'Enviar arquivos' e selecionar os arquivos manualmente pelo computador.";
-
-    const actionBtn = document.createElement('button');
-    actionBtn.type = 'button';
-    actionBtn.className = isCancelled ? 'cca-nlm-cancel-btn cca-nlm-reactivate-btn' : 'cca-nlm-cancel-btn';
-    actionBtn.id = isCancelled ? 'cca-nlm-reactivate-auto-btn' : 'cca-nlm-cancel-auto-btn';
-    actionBtn.title = tooltipText;
-
-    const btnIcon = document.createElement('span');
-    btnIcon.className = 'cca-icon';
-    btnIcon.textContent = isCancelled ? '🔄 ' : '✕ ';
-    actionBtn.appendChild(btnIcon);
-
-    const btnText = document.createTextNode(isCancelled ? 'Reativar envio automático' : 'Cancelar envio automático');
-    actionBtn.appendChild(btnText);
-
-    // Tooltip visual flutuante
-    const bubble = document.createElement('span');
-    bubble.className = 'cca-nlm-tooltip-bubble';
-    bubble.textContent = tooltipText;
-    actionBtn.appendChild(bubble);
-
-    if (isCancelled) {
-      actionBtn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        console.log('[CCA-Bridge] Reativação do envio automático acionada pelo usuário no modal.');
-        __autoUploadCancelledMomentarily = false;
-        __currentBatchInfo.isCancelled = false;
-        if (document.documentElement.dataset) {
-          document.documentElement.dataset.ccaNlmCancelled = '0';
-        }
-        bar.dataset.renderKey = '';
-        window.postMessage({
-          type: 'CCA_NLM_REACTIVATE_AUTO_UPLOAD',
-          batchCode: __currentBatchInfo.batchCode,
-          path: __currentBatchInfo.path
-        }, '*');
-        renderOrUpdateBatchInfo(dialog, uploadBtn);
-        ensureModalButtonHighlighted();
-      };
-    } else {
-      actionBtn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        console.log('[CCA-Bridge] Cancelamento do envio automático acionado pelo usuário no modal.');
-        __autoUploadCancelledMomentarily = true;
-        __currentBatchInfo.isCancelled = true;
-        __armedFiles = null;
-        clearTimeout(__armedTimer);
-        if (document.documentElement.dataset) {
-          document.documentElement.dataset.ccaNlmCancelled = '1';
-        }
-        bar.dataset.renderKey = '';
-        window.postMessage({
-          type: 'CCA_NLM_AUTO_UPLOAD_CANCELLED',
-          batchCode: __currentBatchInfo.batchCode,
-          path: __currentBatchInfo.path
-        }, '*');
-        renderOrUpdateBatchInfo(dialog, uploadBtn);
-        ensureModalButtonHighlighted();
-      };
-    }
-
-    header.appendChild(actionBtn);
     bar.appendChild(header);
 
-    // 3. Aviso explicativo em modo manual se cancelado
-    if (isCancelled) {
-      const hint = document.createElement('div');
-      hint.className = 'cca-nlm-manual-hint';
-      hint.textContent = '✋ Envio automático cancelado no momento. Clique no botão destacado "Enviar arquivos" acima para selecionar arquivos manualmente do seu computador.';
-      bar.appendChild(hint);
-    }
+    bar.onclick = async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (__armedFiles && __armedFiles.length > 0) {
+        bar.disabled = true;
+        try {
+          await executeImmediateDropUpload(__armedFiles, dialog);
+        } finally {
+          bar.disabled = false;
+        }
+        return;
+      }
+      window.postMessage({
+        type: 'CCA_NLM_BATCH_CARD_CLICK',
+        batchCode: rawBatchCode,
+        path: __currentBatchInfo.path || document.documentElement.dataset?.ccaNlmSourcesPath || ''
+      }, '*');
+    };
   }
 
   function ensureModalButtonHighlighted() {
@@ -1099,86 +951,19 @@
       uploadBtn = uploadBtn.closest('button, [role="button"], label, .mdc-button') || uploadBtn;
     }
 
-    if (!uploadBtn.classList.contains('cca-nlm-modal-upload-highlighted')) {
-      console.log('[CCA-Bridge] Destacando botão "Enviar arquivos" no modal do NotebookLM:', uploadBtn);
-      uploadBtn.classList.add('cca-nlm-modal-upload-highlighted', 'cca-nlm-highlighted-btn');
-      uploadBtn.style.setProperty('outline', '3px solid #22c55e', 'important');
-      uploadBtn.style.setProperty('outline-offset', '3px', 'important');
-      uploadBtn.style.setProperty('box-shadow', '0 0 24px rgba(34, 197, 94, 0.9)', 'important');
-      uploadBtn.style.setProperty('animation', 'cca-nlm-pulse 1.2s infinite alternate', 'important');
-      uploadBtn.style.setProperty('cursor', 'pointer', 'important');
-      uploadBtn.style.setProperty('border-radius', '9999px', 'important');
-      try {
-        uploadBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      } catch (_) {}
+    // Garante que o botão nativo "Enviar arquivos" NÃO tenha borda colorida e abra o diretório normalmente
+    if (
+      uploadBtn.classList.contains('cca-nlm-modal-upload-highlighted') ||
+      uploadBtn.classList.contains('cca-nlm-highlighted-btn')
+    ) {
+      uploadBtn.classList.remove('cca-nlm-modal-upload-highlighted', 'cca-nlm-highlighted-btn');
+      uploadBtn.style.removeProperty('outline');
+      uploadBtn.style.removeProperty('outline-offset');
+      uploadBtn.style.removeProperty('box-shadow');
+      uploadBtn.style.removeProperty('animation');
     }
 
     renderOrUpdateBatchInfo(dialog, uploadBtn);
-
-    if (!uploadBtn.__ccaClickAttached) {
-      uploadBtn.__ccaClickAttached = true;
-      uploadBtn.addEventListener(
-        'click',
-        (e) => {
-          if (__autoUploadCancelledMomentarily) {
-            console.log('[CCA-Bridge] Envio automático cancelado momentaneamente. Seleção manual ativada.');
-            return;
-          }
-
-          if (__armedFiles && __armedFiles.length > 0) {
-            console.log('[CCA-Bridge] Clique no botão "Enviar arquivos" com lote armado!');
-            
-            const fileInput = findAnyFileInput(dialog) || findAnyFileInput(document);
-            if (fileInput) {
-              console.log('[CCA-Bridge] Injetando arquivos diretamente no fileInput:', fileInput);
-
-              const filesToInject = __armedFiles;
-              // We do NOT clear __armedFiles yet, because showOpenFilePicker or input.click might still be called by NotebookLM
-              // Let the native hooks clear it. But we will schedule a cleanup.
-              setTimeout(() => {
-                if (__armedFiles === filesToInject) {
-                  __armedFiles = null;
-                  updateArmedDataset(false);
-                }
-              }, 1000);
-              
-              __justInjectedTimestamp = Date.now();
-
-              setFilesOnInput(fileInput, filesToInject);
-              setTimeout(() => {
-                setFilesOnInput(fileInput, filesToInject);
-              }, 30);
-
-              
-              window.postMessage(
-                {
-                  type: 'CCA_NLM_UPLOAD_CONFIRMED',
-                  count: filesToInject.length,
-                  fileNames: filesToInject.map((f) => f.name)
-                },
-                '*'
-              );
-              renderOrUpdateBatchInfo(dialog, uploadBtn);
-            } else {
-              console.log('[CCA-Bridge] fileInput não encontrado. Deixando o clique fluir para que o NotebookLM acione window.showOpenFilePicker (será interceptado).');
-              // NÃO bloqueamos o evento. __armedFiles continua preenchido para o hook do showOpenFilePicker usar.
-            }
-            return;
-          } else {
-            console.log('[CCA-Bridge] Botão clicado sem arquivos armados.');
-            const fileInput = findAnyFileInput(dialog) || findAnyFileInput(document);
-            if (fileInput) {
-              __pendingAutoInjectOnClick = true;
-              window.postMessage({ type: 'CCA_NLM_REQUEST_ARM', path: __currentBatchInfo.path }, '*');
-            } else {
-              console.log('[CCA-Bridge] fileInput não existe. Não podemos armar tardiamente sem perder o gesto do usuário para showOpenFilePicker. Deixando fluir.');
-            }
-            return;
-          }
-        },
-        true
-      );
-    }
 
     // Hook de fechamento do modal pelo usuário (botão X, Fechar, Cancelar)
     if (dialog && !dialog.__ccaCloseHooked) {
@@ -1330,6 +1115,80 @@
 
   initGlobalModalWatcher();
 
+  async function executeImmediateDropUpload(webFiles, dialogHint = null) {
+    if (!webFiles || !webFiles.length) {
+      throw new Error('Nenhum arquivo para anexar.');
+    }
+
+    const modal = dialogHint || getOpenDialog();
+    const sidebarDz = document.querySelector('.xap-uploader-dropzone.sources-list-dropzone');
+    const sidebarVisible = sidebarDz && sidebarDz.getBoundingClientRect().width > 0 && sidebarDz.getBoundingClientRect().height > 0;
+
+    let dropZone = null;
+    if (modal) {
+      dropZone = modal.querySelector('.xap-uploader-dropzone.drop-zone, .xap-uploader-dropzone') || findDropZone(modal);
+    } else if (sidebarVisible) {
+      dropZone = sidebarDz;
+    }
+
+    if (!dropZone) {
+      const opened = await ensureOpenSourcesDialog();
+      if (opened) {
+        await sleep(200);
+        dropZone = opened.querySelector('.xap-uploader-dropzone.drop-zone, .xap-uploader-dropzone') || findDropZone(opened);
+      }
+    }
+
+    if (dropZone) {
+      console.log('[CCA-Bridge] Enviando', webFiles.length, 'arquivo(s) diretamente via dropzone:', dropZone);
+      __justInjectedTimestamp = Date.now();
+      simulateFullDragDrop(dropZone, webFiles);
+      __armedFiles = null;
+      updateArmedDataset(false);
+      window.postMessage(
+        {
+          type: 'CCA_NLM_UPLOAD_CONFIRMED',
+          count: webFiles.length,
+          fileNames: webFiles.map((f) => f.name),
+          method: 'drag_and_drop'
+        },
+        '*'
+      );
+      return {
+        ok: true,
+        method: 'drag_and_drop',
+        count: webFiles.length,
+        fileNames: webFiles.map((f) => f.name)
+      };
+    }
+
+    const fileInput = findAnyFileInput(modal || document);
+    if (fileInput) {
+      console.log('[CCA-Bridge] Enviando via fileInput fallback:', fileInput);
+      __justInjectedTimestamp = Date.now();
+      setFilesOnInput(fileInput, webFiles);
+      __armedFiles = null;
+      updateArmedDataset(false);
+      window.postMessage(
+        {
+          type: 'CCA_NLM_UPLOAD_CONFIRMED',
+          count: webFiles.length,
+          fileNames: webFiles.map((f) => f.name),
+          method: 'file_input'
+        },
+        '*'
+      );
+      return {
+        ok: true,
+        method: 'file_input',
+        count: webFiles.length,
+        fileNames: webFiles.map((f) => f.name)
+      };
+    }
+
+    throw new Error('Área de upload do NotebookLM não encontrada.');
+  }
+
   async function handleUploadFiles(payload) {
     const rawFiles = payload?.files || [];
     if (!rawFiles.length) {
@@ -1360,24 +1219,23 @@
       });
     });
 
+    if (payload?.immediate) {
+      return await executeImmediateDropUpload(webFiles, getOpenDialog());
+    }
+
     console.log(
-      '[CCA-Bridge] Armado interceptador com',
+      '[CCA-Bridge] Lote preparado com',
       webFiles.length,
       'arquivo(s):',
       webFiles.map((f) => f.name)
     );
 
-    // 1. Se o modal não estiver aberto, abre o modal de fontes do NotebookLM
-    let dialog = getOpenDialog();
-    if (!dialog) {
-      dialog = await ensureOpenSourcesDialog();
-    }
-
-    // 2. Arma o interceptador global no MAIN world
+    // Prepara os arquivos para o botão "Lote a enviar" no modal (sem destacar nem interceptar "Enviar arquivos")
     armInterceptor(webFiles, payload);
-
-    // 3. Inicia o watcher contínuo que busca o botão e o destaca no modal do NotebookLM
-    startHighlightWatcher();
+    const dialog = getOpenDialog();
+    if (dialog) {
+      ensureModalButtonHighlighted();
+    }
 
     return {
       ok: true,

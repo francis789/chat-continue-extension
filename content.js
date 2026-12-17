@@ -243,6 +243,8 @@
   let detectedDiscipline = '';
   let detectedAula = '';
   let detectedCommandType = '';
+  let detectedBatchCode = '';
+  let detectedBatchFromPage = '';
   let detectedClassLabel = '';
   let lastMonitoredUrl = location.href;
   let lastObservedUrl = location.href;
@@ -318,11 +320,24 @@
     return match ? match[1].padStart(2, '0') : '';
   }
 
+  function extractBatchCodeForTab(text) {
+    if (!text || typeof text !== 'string') return '';
+    const loteMatch = text.match(/=lote=\s*([A-Z]{2,6}-[A-Z0-9]{5,12})\b/);
+    if (loteMatch && !/^GTM-/i.test(loteMatch[1])) return loteMatch[1];
+    const cmdMatch = text.match(/\bCOMANDO[\s_-]+([A-Z]{2,6}-[A-Z0-9]{5,12})\b/i);
+    if (cmdMatch && !/^GTM-/i.test(cmdMatch[1])) return cmdMatch[1].toUpperCase();
+    const token = extractBatchCodeToken(text);
+    if (token && !/^GTM-/i.test(token)) return token;
+    return '';
+  }
+
   /**
-   * Atualiza o estado de disciplina, aula e comando. Reconstrói o título da aba assim que houver dados.
-   * Formato: DISCIPLINA - XX - TIPO (ex: INGLÊS - 04 - MAP, ou INGLÊS - 04 quando CLS).
+   * Atualiza o estado de disciplina, aula, comando e lote. Reconstrói o título da aba assim que houver dados.
+   * Formatos:
+   * - DISCIPLINA - XX - TIPO (- LOTE)
+   * - LOTE - Título original da aba (quando identificado o lote sem disciplina explícita)
    */
-  function updateClassState(disc = '', aula = '', cmd = '') {
+  function updateClassState(disc = '', aula = '', cmd = '', batch = '') {
     let changed = false;
     if (disc && disc !== detectedDiscipline) {
       detectedDiscipline = disc;
@@ -336,29 +351,68 @@
       detectedCommandType = cmd;
       changed = true;
     }
+    if (batch && !/^GTM-/i.test(batch) && batch !== detectedBatchCode) {
+      detectedBatchCode = batch;
+      changed = true;
+    }
 
-    if (changed && detectedDiscipline) {
+    if (!changed) return;
+
+    if (detectedDiscipline) {
       let newLabel = detectedDiscipline;
       if (detectedAula) {
         newLabel += ` - ${detectedAula}`;
       }
-      if (detectedCommandType) {
+      if (detectedCommandType && detectedCommandType !== 'CLS') {
         newLabel += ` - ${detectedCommandType}`;
       }
+      if (detectedBatchCode && !newLabel.includes(detectedBatchCode)) {
+        newLabel += ` - ${detectedBatchCode}`;
+      }
+      applyDetectedClass(newLabel);
+      return;
+    }
+
+    if (detectedBatchCode) {
+      if (!originalDocumentTitle) {
+        originalDocumentTitle = stripTabTitleMark(document.title) || '';
+      }
+      const cleanOrig = (originalDocumentTitle || '')
+        .replace(new RegExp(`^${detectedBatchCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[-–—·]\\s*`, 'i'), '')
+        .trim();
+      const newLabel = cleanOrig && !cleanOrig.includes(detectedBatchCode)
+        ? `${detectedBatchCode} - ${cleanOrig}`
+        : detectedBatchCode;
       applyDetectedClass(newLabel);
     }
+  }
+
+  function setDetectedBatchExternal(batchCode, { lockFromUpload = false } = {}) {
+    const clean = String(batchCode || '').trim();
+    if (!clean || /^GTM-/i.test(clean)) return;
+    if (lockFromUpload) {
+      detectedBatchFromPage = clean;
+    } else if (detectedBatchFromPage && detectedBatchFromPage !== clean) {
+      // Preserva o lote da conversa já aberta na aba até haver upload explícito nela
+      return;
+    }
+    updateClassState('', '', '', clean);
   }
 
   /**
    * Processa qualquer fragmento de texto (nomes de arquivos, inputs, chat, etc.)
    */
-  function processTextForClassInfo(text) {
+  function processTextForClassInfo(text, { fromPageContent = true } = {}) {
     if (!text || typeof text !== 'string') return;
     const cmd = extractCommandType(text);
     const disc = extractDiscipline(text);
     const aula = extractAula(text);
-    if (cmd || disc || aula) {
-      updateClassState(disc, aula, cmd);
+    const batch = extractBatchCodeForTab(text);
+    if (batch && fromPageContent && !detectedBatchFromPage) {
+      detectedBatchFromPage = batch;
+    }
+    if (cmd || disc || aula || batch) {
+      updateClassState(disc, aula, cmd, batch);
     }
   }
 
@@ -409,6 +463,8 @@
       detectedDiscipline = '';
       detectedAula = '';
       detectedCommandType = '';
+      detectedBatchCode = '';
+      detectedBatchFromPage = '';
     }
     if (
       originalDocumentTitle &&
@@ -441,7 +497,10 @@
     ) {
       return;
     }
-    dlog('Disciplina/Aula detectada para a aba:', label);
+    if (!originalDocumentTitle) {
+      originalDocumentTitle = stripTabTitleMark(document.title) || '';
+    }
+    dlog('Disciplina/Lote detectado para a aba:', label);
     detectedClassLabel = label;
     syncTabTitle();
     ensureVisualObservers();
@@ -453,17 +512,19 @@
     // 1. Textareas e campos editáveis (onde o usuário digita ou cola)
     const inputEls = document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"]');
     for (const input of inputEls) {
+      if (input.closest('#cca-root')) continue;
       const val = input.value || input.innerText || '';
       if (val && val.length < 5000) {
         processTextForClassInfo(val);
       }
     }
 
-    // 2. Chips e elementos de arquivo anexado na UI do chat (ignora scripts, styles, iframes e noscripts)
+    // 2. Chips, fontes e elementos de arquivo anexado na UI do chat
     const fileCandidates = document.querySelectorAll(
-      '[data-filename], [data-name], [title*="Aula" i], [title*="="], [title*="COMANDO" i], [aria-label*="Aula" i], [aria-label*="="], [aria-label*="COMANDO" i], [class*="attachment" i], [class*="file" i], [data-testid*="attachment" i], [data-testid*="file" i]'
+      '[data-filename], [data-name], [title*="Aula" i], [title*="="], [title*="COMANDO" i], [aria-label*="Aula" i], [aria-label*="="], [aria-label*="COMANDO" i], [class*="attachment" i], [class*="file" i], [data-testid*="attachment" i], [data-testid*="file" i], .new-file-preview-container, uploader-file-preview, .source-title, [class*="source-title" i], [class*="source-name" i]'
     );
     for (const el of fileCandidates) {
+      if (el.closest('#cca-root')) continue;
       const tag = el.tagName ? el.tagName.toLowerCase() : '';
       if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'iframe' || tag === 'svg') continue;
 
@@ -471,17 +532,17 @@
                   el.getAttribute('data-name') ||
                   el.getAttribute('title') ||
                   el.getAttribute('aria-label') ||
-                  (el.children.length === 0 && el.textContent.length < 300 ? el.textContent : '');
+                  (el.textContent && el.textContent.length < 300 ? el.textContent : '');
       if (txt) {
         processTextForClassInfo(txt);
       }
     }
 
-    // 3. Procura por qualquer elemento contendo "COMANDO" na página
+    // 3. Procura por elementos contendo "COMANDO" ou "=lote=" na página
     try {
       if (document.evaluate) {
         const xpathRes = document.evaluate(
-          "//*[contains(text(), 'COMANDO') and not(self::script) and not(self::style) and not(self::noscript)]",
+          "//*[(contains(text(), 'COMANDO') or contains(text(), '=lote=')) and not(self::script) and not(self::style) and not(self::noscript)]",
           document,
           null,
           XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
@@ -489,19 +550,21 @@
         );
         for (let i = 0; i < xpathRes.snapshotLength; i++) {
           const node = xpathRes.snapshotItem(i);
+          if (node.parentElement?.closest('#cca-root')) continue;
           const txt = node.textContent || '';
-          if (txt && txt.length < 300) {
+          if (txt && txt.length < 500) {
             processTextForClassInfo(txt);
           }
         }
       }
     } catch {}
 
-    // 4. Mensagens enviadas pelo usuário
+    // 4. Mensagens enviadas pelo usuário e respostas no chat ativo
     const userMessages = document.querySelectorAll(
-      '[data-message-author-role="user"], [data-testid*="user-message" i], [class*="user-message" i], [class*="human" i]'
+      '[data-message-author-role="user"], [data-testid*="user-message" i], [class*="user-message" i], [class*="human" i], user-query, model-response, [class*="query-text" i]'
     );
     for (const msgEl of userMessages) {
+      if (msgEl.closest('#cca-root')) continue;
       const txt = msgEl.innerText || msgEl.textContent || '';
       if (txt && txt.length < 10000) {
         processTextForClassInfo(txt);
@@ -2485,23 +2548,27 @@
   }
 
   function runHeartbeat(now = Date.now()) {
-    // Sincroniza e detecta disciplina/aula ao mudar de URL ou periodicamente
+    // Sincroniza e detecta disciplina/aula/lote ao mudar de URL ou periodicamente
     if (location.href !== lastMonitoredUrl) {
       lastMonitoredUrl = location.href;
       detectedDiscipline = '';
       detectedAula = '';
       detectedCommandType = '';
+      detectedBatchCode = '';
+      detectedBatchFromPage = '';
       detectedClassLabel = '';
+      originalDocumentTitle = '';
       scanForClassInfo();
     } else {
-      const needsScan = !detectedDiscipline || !detectedCommandType;
+      const needsScan = !detectedDiscipline || !detectedCommandType || !detectedBatchCode;
       if (needsScan && now - lastClassScanAt >= 2000) {
         lastClassScanAt = now;
         scanForClassInfo();
       }
     }
+    syncTabTitle();
 
-    // NotebookLM e Gemini: checa mudança de URL, mantém botão flutuante do Gemini e destaque no NotebookLM
+    // NotebookLM e Gemini: checa mudança de URL, mantém botão flutuante ao lado do campo de mensagem
     if (isNotebookLM() || isGemini()) {
       if (location.href !== lastObservedUrl) {
         lastObservedUrl = location.href;
@@ -2509,10 +2576,8 @@
         void autoCaptureClipboardPath();
       } else if (
         isNotebookLM() &&
-        state.autoUploadFiles &&
         isNotebookLMNotebookPage() &&
         state.nlmSourcesPath &&
-        !userCancelledModalUpload &&
         !userDismissedModal
       ) {
         const dialog = getNotebookLMOpenDialog();
@@ -2522,7 +2587,7 @@
         }
       }
     }
-    if (isGeminiApp()) {
+    if (isGeminiApp() || isNotebookLM()) {
       ensureGeminiAttachButton();
     }
 
@@ -3942,6 +4007,9 @@
       panelBatchCode.textContent = isPathValid ? (batchCode || 'Nenhum') : 'Nenhuma';
     }
     updateGeminiAttachButtonState(isPathValid ? batchCode : '', isPathValid ? targetPath : '');
+    if (isPathValid && extractBatchCodeToken(batchCode)) {
+      setDetectedBatchExternal(extractBatchCodeToken(batchCode));
+    }
 
     if (highlight && isPathValid) {
       pasteBtn?.classList.add('cca-btn-highlighted');
@@ -4027,10 +4095,9 @@
   let userCancelledModalUpload = false;
 
   async function autoArmAndHighlightModalUpload(targetPath, force = false) {
-    if (!targetPath || !isValidFolderPath(targetPath) || !isNotebookLM() || !isNotebookLMNotebookPage()) return;
+    if (!targetPath || !isValidSourceTarget(targetPath) || !isNotebookLM() || !isNotebookLMNotebookPage()) return;
     if (isAutoArming) return;
-    // Se o envio automático estiver desabilitado, cancelado pelo usuário no momento ou a pasta já foi enviada, não re-arma sozinho
-    if (!force && (userCancelledModalUpload || !state.autoUploadFiles || lastUploadedPath === targetPath)) return;
+    if (!force && lastUploadedPath === targetPath) return;
 
     // CRUCIAL: Só executa preparação se o modal de fontes do NotebookLM estiver REALMENTE aberto na tela!
     const dialog = getNotebookLMOpenDialog();
@@ -4039,14 +4106,14 @@
     // O modal está aberto na tela, portanto não está descartado
     userDismissedModal = false;
 
-    // Evita chamadas repetidas desnecessárias se o bridge já estiver armado com os arquivos do caminho solicitado
+    // Evita chamadas repetidas desnecessárias se o bridge já estiver preparado com os arquivos do caminho solicitado
     const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
     if (!force && lastAutoArmedPath === targetPath && isBridgeArmed) return;
 
     isAutoArming = true;
     lastAutoArmedPath = targetPath;
     const batchCode = extractBatchCode(targetPath);
-    dlog('autoArmAndHighlightModalUpload: preparando fontes para destacar modal:', targetPath, 'Lote:', batchCode);
+    dlog('autoArmAndHighlightModalUpload: preparando card do lote no modal:', targetPath, 'Lote:', batchCode);
 
     try {
       chrome.runtime.sendMessage({ type: 'cca-read-folder-files', path: targetPath }, async (res) => {
@@ -4057,29 +4124,30 @@
           if (res?.error === 'no_handle') {
             setStatus('Clique em "Conectar pasta" para selecionar a pasta raiz dos arquivos.');
           } else {
-            setStatus(`Pasta "${targetPath}":<br>${errMsg}`);
+            setStatus(`Pasta "${escapeHtml(targetPath)}":<br>${escapeHtml(errMsg)}`);
           }
           return;
         }
 
         const files = res.files;
         if (!files || !files.length) {
-          setStatus(`Nenhum arquivo encontrado em "${res.folderName}".`);
+          setStatus(`Nenhum arquivo encontrado em "${escapeHtml(res.folderName || targetPath)}".`);
           return;
         }
 
-        const resolvedBatchCode = res.folderName || batchCode;
+        const resolvedBatchCode = extractBatchCode(res.folderName || batchCode) || res.folderName || batchCode;
         callMainWorldBridge('update_batch_info', {
           batchCode: resolvedBatchCode,
           folderName: res.folderName || resolvedBatchCode,
           path: targetPath,
-          count: files.length,
-          autoUpload: state.autoUploadFiles
+          count: files.length
         });
 
         checkAndUpdateInputWithFiles(files, targetPath, true);
+        if (extractBatchCodeToken(resolvedBatchCode)) {
+          setDetectedBatchExternal(extractBatchCodeToken(resolvedBatchCode));
+        }
 
-        setStatus(`📁 Lote <strong>${escapeHtml(resolvedBatchCode)}</strong>: <strong>${files.length}</strong> arquivo(s) prontos. Destacando botão no modal…`);
         try {
           const result = await uploadFilesToNotebookLM(files, 'file', {
             batchCode: resolvedBatchCode,
@@ -4088,12 +4156,12 @@
           });
           if (result?.waitingManualClick) {
             setStatus(
-              `👉 <strong>Pronto para adicionar!</strong> Dê <strong>1 clique no botão destacado em verde ("↑ Enviar arquivos")</strong> no centro da tela.<br>` +
-              `Lote: <strong style="color:#7ee787;">${escapeHtml(resolvedBatchCode)}</strong> (${result.count} arquivos).`
+              `📦 Lote <strong style="color:#7ee787;">${escapeHtml(resolvedBatchCode)}</strong> (${result.count} arquivo(s)) pronto.<br>` +
+              `Clique no card <strong>"Lote a enviar"</strong> no modal para anexar sem abrir janela, ou em <strong>"Enviar arquivos"</strong> para escolher manualmente.`
             );
           }
         } catch (uErr) {
-          console.warn('[CCA] Erro ao armar modal:', uErr);
+          console.warn('[CCA] Erro ao preparar card do modal:', uErr);
         }
       });
     } catch (err) {
@@ -4123,9 +4191,7 @@
           const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
           if (
             isNotebookLM() &&
-            state.autoUploadFiles &&
             isNotebookLMNotebookPage() &&
-            !userCancelledModalUpload &&
             !userDismissedModal &&
             !isBridgeArmed &&
             getNotebookLMOpenDialog()
@@ -4168,9 +4234,7 @@
       const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
       if (
         isNotebookLM() &&
-        state.autoUploadFiles &&
         isNotebookLMNotebookPage() &&
-        !userCancelledModalUpload &&
         (!isBridgeArmed || isNewPath) &&
         !userDismissedModal &&
         getNotebookLMOpenDialog()
@@ -4184,9 +4248,7 @@
         const isBridgeArmed = document.documentElement.dataset?.ccaNlmArmed === '1';
         if (
           isNotebookLM() &&
-          state.autoUploadFiles &&
           isNotebookLMNotebookPage() &&
-          !userCancelledModalUpload &&
           !isBridgeArmed &&
           getNotebookLMOpenDialog()
         ) {
@@ -4458,6 +4520,13 @@
       persistUiFields();
       highlightSendButton(true, targetPath);
 
+      if (isNotebookLM() && !isNotebookLMNotebookPage()) {
+        geminiAttachBusy = false;
+        setStatus('Abra ou crie um caderno do NotebookLM antes de anexar fontes.');
+        flashGeminiAttachFeedback('error', 'Abra um caderno', 'Abra um caderno do NotebookLM primeiro.', 3000);
+        return;
+      }
+
       setGeminiAttachButtonVisual('loading', batchCode || 'Anexando…', `Lendo arquivos de "${batchCode || targetPath}"…`);
       setStatus(`Lendo arquivos do lote <strong>${escapeHtml(batchCode || targetPath)}</strong>…`);
 
@@ -4483,27 +4552,36 @@
           }
 
           const resolvedCode = extractBatchCode(res.folderName || batchCode) || res.folderName || batchCode;
-          const result = await attachFilesToGemini(files);
+          const result = isNotebookLM()
+            ? await uploadFilesToNotebookLM(files, 'file', {
+                batchCode: resolvedCode,
+                folderName: res.folderName || resolvedCode,
+                path: targetPath,
+                immediate: true
+              })
+            : await attachFilesToGemini(files);
 
           checkAndUpdateInputWithFiles(files, targetPath, true);
           for (const f of files) {
             processTextForClassInfo(f.name);
           }
+          setDetectedBatchExternal(resolvedCode, { lockFromUpload: true });
 
           const namesPreview = (result.fileNames || []).slice(0, 3).join(', ') + ((result.fileNames?.length || 0) > 3 ? '…' : '');
+          const destName = isNotebookLM() ? 'NotebookLM' : 'Gemini';
           setStatus(
-            `✓ <strong>${result.count}</strong> arquivo(s) do lote <strong>${escapeHtml(resolvedCode)}</strong> anexado(s) no Gemini!<br>` +
+            `✓ <strong>${result.count}</strong> arquivo(s) do lote <strong>${escapeHtml(resolvedCode)}</strong> anexado(s) no ${destName}!<br>` +
             `<small>[${escapeHtml(namesPreview)}]</small>`
           );
           flashGeminiAttachFeedback(
             'success',
             `✓ ${result.count} (${resolvedCode})`,
-            `${result.count} arquivo(s) anexado(s): ${result.fileNames.join(', ')}`,
+            `${result.count} arquivo(s) anexado(s): ${(result.fileNames || []).join(', ')}`,
             2800
           );
         } catch (err) {
-          console.error('[CCA] Erro ao anexar arquivos no Gemini:', err);
-          setStatus(`Falha ao anexar arquivos no Gemini: ${escapeHtml(err?.message || String(err))}`);
+          console.error('[CCA] Erro ao anexar arquivos:', err);
+          setStatus(`Falha ao anexar arquivos: ${escapeHtml(err?.message || String(err))}`);
           flashGeminiAttachFeedback('error', 'Erro ao anexar', err?.message || String(err), 3500);
         } finally {
           geminiAttachBusy = false;
@@ -4516,13 +4594,30 @@
     }
   }
 
-  function ensureGeminiAttachButton() {
-    if (!isGeminiApp()) return;
-    const plusBtn = document.querySelector('button[aria-label="Envio e ferramentas"], simplified-input-menu button[aria-haspopup="menu"]');
-    const inputAreaContainer = plusBtn?.closest('.input-area-container') || document.querySelector('.input-area-container');
-    if (!inputAreaContainer || !plusBtn) return;
+  function findFloatingAttachContainer() {
+    if (isGeminiApp()) {
+      const plusBtn = document.querySelector('button[aria-label="Envio e ferramentas"], simplified-input-menu button[aria-haspopup="menu"]');
+      const hostEl = plusBtn?.closest('.input-area-container') || document.querySelector('.input-area-container');
+      if (hostEl && plusBtn) return { hostEl, isNlm: false };
+      return null;
+    }
+    if (isNotebookLM() && isNotebookLMNotebookPage()) {
+      const hostEl = document.querySelector('.query-box-container') || document.querySelector('query-box .input-group');
+      const inputEl = hostEl?.querySelector('textarea[aria-label="Caixa de consulta"], textarea.query-box-input');
+      if (hostEl && inputEl) return { hostEl, isNlm: true };
+      return null;
+    }
+    return null;
+  }
 
-    let wrap = inputAreaContainer.querySelector('#cca-gemini-attach-wrap');
+  function ensureGeminiAttachButton() {
+    const target = findFloatingAttachContainer();
+    if (!target) return;
+    const { hostEl, isNlm } = target;
+
+    hostEl.classList.add('cca-floating-attach-host');
+
+    let wrap = hostEl.querySelector('#cca-gemini-attach-wrap');
     if (!wrap) {
       wrap = document.createElement('div');
       wrap.id = 'cca-gemini-attach-wrap';
@@ -4551,15 +4646,20 @@
       });
 
       wrap.appendChild(btn);
-      inputAreaContainer.insertBefore(wrap, inputAreaContainer.firstChild);
+      hostEl.insertBefore(wrap, hostEl.firstChild);
       updateGeminiAttachButtonState();
     }
 
-    // Posiciona acima do + se a janela estiver estreita e não houver espaço à esquerda
+    wrap.classList.toggle('cca-floating-attach-nlm', isNlm);
+
+    // Posiciona acima se a janela/painel estiver estreito e não houver espaço à esquerda
     try {
-      const rect = inputAreaContainer.getBoundingClientRect();
-      const parentRect = inputAreaContainer.parentElement?.getBoundingClientRect();
-      const leftSpace = parentRect ? (rect.left - parentRect.left) : rect.left;
+      const rect = hostEl.getBoundingClientRect();
+      const boundaryEl = isNlm
+        ? hostEl.closest('chat-panel, section.chat-panel, .panel-container')
+        : hostEl.parentElement;
+      const boundaryRect = boundaryEl?.getBoundingClientRect();
+      const leftSpace = boundaryRect ? (rect.left - boundaryRect.left) : rect.left;
       wrap.classList.toggle('cca-gemini-attach-compact-top', leftSpace < 155);
     } catch (_) {}
   }
@@ -4598,6 +4698,7 @@
           for (const f of files) {
             processTextForClassInfo(f.name);
           }
+          setDetectedBatchExternal(resolvedBatchCode, { lockFromUpload: true });
           const namesPreview = (result.fileNames || []).slice(0, 3).join(', ') + ((result.fileNames?.length || 0) > 3 ? '…' : '');
           setStatus(`✓ <strong>${result.count}</strong> arquivo(s) do lote <strong>${escapeHtml(resolvedBatchCode)}</strong> anexado(s) no Gemini [${escapeHtml(namesPreview)}]!`);
           flashGeminiAttachFeedback('success', `✓ ${result.count} (${resolvedBatchCode})`, `${result.count} arquivo(s) anexado(s)`, 2800);
@@ -4640,37 +4741,39 @@
 
       checkAndUpdateInputWithFiles(files, cleanTarget, true);
 
-      const resolvedBatchCode = res.folderName || extractBatchCode(cleanTarget);
+      const resolvedBatchCode = extractBatchCode(res.folderName || cleanTarget) || res.folderName || extractBatchCode(cleanTarget);
       callMainWorldBridge('update_batch_info', {
         batchCode: resolvedBatchCode,
         folderName: res.folderName || resolvedBatchCode,
         path: cleanTarget,
-        count: files.length,
-        autoUpload: state.autoUploadFiles
+        count: files.length
       });
 
-      setStatus(`Encontrados <strong>${files.length}</strong> arquivo(s) em "${escapeHtml(resolvedBatchCode)}". Abrindo modal e preparando envio ${actionDesc}…`);
+      setStatus(`Encontrados <strong>${files.length}</strong> arquivo(s) em "${escapeHtml(resolvedBatchCode)}". Anexando ${actionDesc}…`);
 
       try {
         const result = await uploadFilesToNotebookLM(files, mode, {
           batchCode: resolvedBatchCode,
           folderName: res.folderName || resolvedBatchCode,
-          path: cleanTarget
+          path: cleanTarget,
+          immediate: mode !== 'text'
         });
         if (result.waitingManualClick) {
           setStatus(
-            `👉 <strong>Pronto para injetar!</strong> Dê <strong>1 clique no botão destacado em verde</strong> ("Selecionar arquivos / Enviar arquivos") no centro da tela.<br>` +
-            `Lote: <strong style="color:#7ee787;">${escapeHtml(resolvedBatchCode)}</strong> (${result.count} arquivo${result.count > 1 ? 's' : ''}).`
+            `📦 Lote <strong style="color:#7ee787;">${escapeHtml(resolvedBatchCode)}</strong> (${result.count} arquivo${result.count > 1 ? 's' : ''}) pronto.<br>` +
+            `Clique no botão <strong>"Lote a enviar"</strong> no modal para anexar diretamente.`
           );
           return;
         }
 
+        setDetectedBatchExternal(resolvedBatchCode, { lockFromUpload: true });
         const namesPreview = (result.fileNames || []).slice(0, 3).join(', ') + ((result.fileNames?.length || 0) > 3 ? '…' : '');
         let methodDesc = ' (upload de arquivos)';
         if (result.method === 'copied_text') methodDesc = ' (texto copiado)';
         else if (result.method === 'drag_and_drop') methodDesc = ' (arrastar e soltar)';
         else if (result.method === 'file_picker_api') methodDesc = ' (File Picker API)';
         setStatus(`✓ <strong>${result.count}</strong> fonte(s) enviada(s) ao NotebookLM${methodDesc} [${namesPreview}]!`);
+        flashGeminiAttachFeedback('success', `✓ ${result.count} (${resolvedBatchCode})`, `${result.count} fonte(s) enviada(s)`, 2800);
       } catch (err) {
         console.error('[CCA] uploadFilesToNotebookLM erro:', err);
         setStatus(`Falha ao adicionar fontes: ${err.message || String(err)}`);
@@ -4678,36 +4781,30 @@
     });
   }
 
-  // Listener para confirmação de upload pelo interceptador armado do Main World
+  // Listener para confirmação de upload e clique no botão de lote no modal
   window.addEventListener('message', (ev) => {
+    if (ev.data?.type === 'CCA_NLM_BATCH_CARD_CLICK') {
+      void handleGeminiAttachFromClipboard();
+      return;
+    }
+
     if (ev.data?.type === 'CCA_NLM_UPLOAD_CONFIRMED') {
       lastUploadedPath = state.nlmSourcesPath || '';
       userDismissedModal = true;
       userCancelledModalUpload = false;
       syncNlmDataset();
+      const uploadedBatch = extractBatchCode(state.nlmSourcesPath);
+      if (uploadedBatch && extractBatchCodeToken(uploadedBatch)) {
+        setDetectedBatchExternal(extractBatchCodeToken(uploadedBatch), { lockFromUpload: true });
+      }
       highlightSendButton(false);
       const names = (ev.data.fileNames || []).slice(0, 3).join(', ') + ((ev.data.fileNames?.length || 0) > 3 ? '…' : '');
-      setStatus(`✓ <strong>${ev.data.count}</strong> fonte(s) enviada(s) ao NotebookLM (upload de arquivos)!<br>[${names}]`);
+      setStatus(`✓ <strong>${ev.data.count}</strong> fonte(s) enviada(s) ao NotebookLM!<br>[${escapeHtml(names)}]`);
       if (Array.isArray(ev.data.fileNames) && ev.data.fileNames.length > 0) {
         checkAndUpdateInputWithFiles(ev.data.fileNames, 'nlm-upload-confirmed', true);
-      }
-    }
-
-    if (ev.data?.type === 'CCA_NLM_AUTO_UPLOAD_CANCELLED') {
-      userCancelledModalUpload = true;
-      syncNlmDataset();
-      setStatus(
-        `✋ <strong>Envio automático cancelado no momento.</strong><br>` +
-        `Clique no botão destacado <strong>"Enviar arquivos"</strong> no modal para selecionar manualmente pelo computador.`
-      );
-    }
-
-    if (ev.data?.type === 'CCA_NLM_REACTIVATE_AUTO_UPLOAD') {
-      userCancelledModalUpload = false;
-      syncNlmDataset();
-      const targetPath = ev.data.path || state.nlmSourcesPath;
-      if (targetPath) {
-        void autoArmAndHighlightModalUpload(targetPath, true);
+        for (const fn of ev.data.fileNames) {
+          processTextForClassInfo(fn);
+        }
       }
     }
 
@@ -4717,17 +4814,8 @@
       callMainWorldBridge('update_batch_info', {
         batchCode: bCode,
         folderName: bCode,
-        path: state.nlmSourcesPath || '',
-        autoUpload: state.autoUploadFiles,
-        isCancelled: userCancelledModalUpload
+        path: state.nlmSourcesPath || ''
       });
-    }
-
-    if (ev.data?.type === 'CCA_NLM_REQUEST_ARM') {
-      const targetPath = ev.data.path || state.nlmSourcesPath;
-      if (targetPath) {
-        void autoArmAndHighlightModalUpload(targetPath, true);
-      }
     }
 
     if (ev.data?.type === 'CCA_NLM_MODAL_OPENED') {
@@ -4740,11 +4828,9 @@
       callMainWorldBridge('update_batch_info', {
         batchCode: bCode,
         folderName: bCode,
-        path: state.nlmSourcesPath || '',
-        autoUpload: state.autoUploadFiles,
-        isCancelled: false
+        path: state.nlmSourcesPath || ''
       });
-      if (state.autoUploadFiles && isNotebookLMNotebookPage() && state.nlmSourcesPath) {
+      if (isNotebookLMNotebookPage() && state.nlmSourcesPath) {
         void autoArmAndHighlightModalUpload(state.nlmSourcesPath, true);
       }
     }
@@ -4753,17 +4839,20 @@
       userDismissedModal = true;
       userCancelledModalUpload = false;
       syncNlmDataset();
-      if (state.nlmSourcesPath && isValidFolderPath(state.nlmSourcesPath)) {
+      if (state.nlmSourcesPath && isValidSourceTarget(state.nlmSourcesPath)) {
         highlightSendButton(true, state.nlmSourcesPath);
-        setStatus(
-          `Modal de fontes fechado.<br>` +
-          `Pasta detectada: <strong style="word-break: break-all; color: #58a6ff;">${state.nlmSourcesPath}</strong><br>` +
-          `Lote: <strong style="color: #7ee787;">${escapeHtml(extractBatchCode(state.nlmSourcesPath))}</strong><br>` +
-          `Clique em <strong>"Enviar Arquivos"</strong> quando desejar adicionar.`
-        );
+        if (!state.armed) {
+          setStatus(
+            `Modal de fontes fechado.<br>` +
+            `Pasta detectada: <strong style="word-break: break-all; color: #58a6ff;">${escapeHtml(state.nlmSourcesPath)}</strong><br>` +
+            `Lote: <strong style="color: #7ee787;">${escapeHtml(extractBatchCode(state.nlmSourcesPath))}</strong>`
+          );
+        }
       } else {
         highlightSendButton(false);
-        setStatus('Modal de fontes fechado. Nenhuma pasta identificada.');
+        if (!state.armed) {
+          setStatus('Modal de fontes fechado. Nenhuma pasta identificada.');
+        }
       }
     }
   });
@@ -6532,7 +6621,7 @@
       } else {
         highlightSendButton(false);
       }
-      if (isGeminiApp()) {
+      if (isGeminiApp() || isNotebookLM()) {
         ensureGeminiAttachButton();
       }
       void autoCaptureClipboardPath();
@@ -6826,7 +6915,7 @@
       if (isNotebookLM() || isGemini()) {
         void autoCaptureClipboardPath();
       }
-      if (isGeminiApp()) {
+      if (isGeminiApp() || isNotebookLM()) {
         ensureGeminiAttachButton();
       }
     }
@@ -6854,7 +6943,7 @@
     if (isNotebookLM() || isGemini()) {
       void autoCaptureClipboardPath();
     }
-    if (isGeminiApp()) {
+    if (isGeminiApp() || isNotebookLM()) {
       ensureGeminiAttachButton();
     }
     if (!state.armed && !state.deletingNotebooks) return;
@@ -6870,7 +6959,7 @@
     if (isNotebookLM() || isGemini()) {
       void autoCaptureClipboardPath();
     }
-    if (isGeminiApp()) {
+    if (isGeminiApp() || isNotebookLM()) {
       ensureGeminiAttachButton();
     }
     console.log(`[CCA] Chat Continue Auto v${extVersion} carregado e ativo.`);
